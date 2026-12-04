@@ -140,7 +140,7 @@
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@types/three": "0.185.1",
-    "@vitejs/plugin-react": "^6.0.1",
+    "@vitejs/plugin-react": "^6.3.0",
     "@vitest/coverage-v8": "catalog:",
     "ai": "^6.0.304",
     "ai-elements": "^1.9.0",
