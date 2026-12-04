@@ -147,7 +147,7 @@
     "fake-indexeddb": "^6.2.5",
     "jsdom": "^29.1.1",
     "lightningcss": "^1.29.1",
-    "oxlint": "^1.62.0",
+    "oxlint": "^1.95.0",
     "postcss": "^8.5.29",
     "prettier": "^3.9.10",
     "storybook": "^10.6.2",
