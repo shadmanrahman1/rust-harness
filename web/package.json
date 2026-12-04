@@ -54,7 +54,7 @@
     "@shikijs/monaco": "catalog:",
     "@streamdown/cjk": "^1.0.4",
     "@streamdown/code": "^1.1.1",
-    "@streamdown/math": "^1.0.2",
+    "@streamdown/math": "^1.0.4",
     "@streamdown/mermaid": "^1.0.3",
     "@tailwindcss/typography": "^0.5.19",
     "@tanstack/query-persist-client-core": "^5.101.2",
