@@ -1,7 +1,7 @@
 //! Core discovery, branding, SPA serving, agent management, and conversation CRUD routes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -794,24 +794,16 @@ async fn get_agent_config(
         .agents()
         .get(&id)?
         .ok_or_else(|| ServerError::not_found(format!("agent {id} not found")))?;
-    let bundle_path = PathBuf::from(&agent.bundle_location);
-    let spec_json = if bundle_path.join("config.yaml").is_file() {
-        parse_agent_bundle(&bundle_path, false)
-            .ok()
-            .and_then(|s| serde_json::to_value(s).ok())
-            .unwrap_or_else(|| json!({"name": agent.name}))
-    } else if bundle_path.join("bundle/config.yaml").is_file() {
-        parse_agent_bundle(&bundle_path.join("bundle"), false)
-            .ok()
-            .and_then(|s| serde_json::to_value(s).ok())
-            .unwrap_or_else(|| json!({"name": agent.name}))
-    } else {
-        json!({
-            "spec_version": 1,
-            "name": agent.name,
-            "description": agent.description,
-        })
-    };
+    let spec_json =
+        if let Some(loaded) = crate::live_runner::load_agent_bundle(&state.artifact_dir, &agent) {
+            loaded.to_config_json(&agent.name, agent.description.as_deref())
+        } else {
+            json!({
+                "spec_version": 1,
+                "name": agent.name,
+                "description": agent.description,
+            })
+        };
     Ok(Json(json!({
         "agent_id": agent.id,
         "name": agent.name,

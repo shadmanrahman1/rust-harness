@@ -67,6 +67,7 @@ pub fn session_routes() -> Router<Arc<AppState>> {
             post(reset_model_override),
         )
         .route("/v1/sessions/{id}/items", get(list_session_items))
+        .route("/v1/sessions/{id}/agent", get(get_session_agent))
         .route("/v1/sessions/{id}/agent_costs", get(get_agent_costs))
         .route("/v1/sessions/{id}/child_sessions", get(list_child_sessions))
         .route("/v1/sessions/{id}/side_chats", get(list_side_chats))
@@ -406,6 +407,19 @@ async fn create_session(
         .or_else(|| body.get("parent_conversation_id"))
         .and_then(JsonValue::as_str)
         .map(str::to_string);
+    let sub_agent_name = body
+        .get("sub_agent_name")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let agent_id = match agent_id {
+        Some(aid) => Some(aid),
+        None => parent_id
+            .as_deref()
+            .and_then(|pid| state.conversations().get_conversation(pid).ok().flatten())
+            .and_then(|parent| parent.agent_id),
+    };
     let kind = if parent_id.is_some() {
         Some("sub_agent".to_string())
     } else {
@@ -419,6 +433,7 @@ async fn create_session(
         .create_conversation(CreateConversationParams {
             kind,
             agent_id,
+            sub_agent_name,
             title: body
                 .get("title")
                 .and_then(JsonValue::as_str)
@@ -1419,11 +1434,7 @@ async fn ingest_single_event(
             } else {
                 event_type
             };
-            let is_native = conv
-                .harness_override
-                .as_deref()
-                .is_some_and(|h| rh_core::is_native_harness(Some(h)));
-            if is_native && item_type == "message" {
+            if item_type == "message" && state.live_runner.is_running(&conv.id).await {
                 let pending_id = format!("pending_{}", generate_uuid_hex());
                 let entry = PendingInputEntry {
                     pending_id: pending_id.clone(),
@@ -1435,7 +1446,7 @@ async fn ingest_single_event(
                     .pending_inputs
                     .write()
                     .await
-                    .entry(conv.id.clone())
+                    .entry(rh_db::normalize_uuid(&conv.id))
                     .or_default()
                     .push(entry);
                 return Ok(json!({ "queued": true, "pending_id": pending_id }));
@@ -1455,6 +1466,13 @@ async fn ingest_single_event(
                         .or_insert_with(|| json!("user"));
                 }
             }
+            let is_user_msg = item_type == "message"
+                && item_data.get("role").and_then(JsonValue::as_str) == Some("user");
+            let prompt_text = if is_user_msg {
+                extract_prompt_text(&item_data)
+            } else {
+                String::new()
+            };
             let appended = state.conversations().append_items(
                 &conv.id,
                 &[NewConversationItem {
@@ -1485,6 +1503,12 @@ async fn ingest_single_event(
                     },
                 )
                 .await;
+            if is_user_msg && !prompt_text.trim().is_empty() {
+                state
+                    .live_runner
+                    .enqueue_or_start_turn(Arc::clone(state), conv.id.clone(), prompt_text)
+                    .await;
+            }
             Ok(json!({ "queued": true, "item_id": first.id }))
         }
         "external_conversation_item" => {
@@ -1588,6 +1612,7 @@ async fn ingest_single_event(
             Ok(json!({ "queued": false }))
         }
         "interrupt" => {
+            let _ = state.live_runner.cancel(&conv.id).await;
             let _ = state
                 .supervisor
                 .interrupt_turn(&conv.id, Some("user_interrupt"))
@@ -1624,6 +1649,7 @@ async fn ingest_single_event(
             Ok(json!({ "queued": false }))
         }
         "stop_session" => {
+            let _ = state.live_runner.cancel(&conv.id).await;
             let _ = state
                 .supervisor
                 .stop_session(&conv.id, Some("stop_session"))
@@ -2272,4 +2298,39 @@ fn extract_prompt_text(data: &JsonValue) -> String {
         return s.to_string();
     }
     String::new()
+}
+
+async fn get_session_agent(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ServerResult<Json<JsonValue>> {
+    let conv = state
+        .conversations()
+        .get_conversation(&id)?
+        .ok_or_else(|| ServerError::not_found(format!("session {id} not found")))?;
+    let aid = conv
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| ServerError::not_found(format!("session {id} has no assigned agent")))?;
+    let agent = state
+        .agents()
+        .get(aid)?
+        .ok_or_else(|| ServerError::not_found(format!("agent {aid} not found")))?;
+    let loaded = crate::live_runner::load_agent_bundle(&state.artifact_dir, &agent);
+    let config_json = loaded
+        .as_ref()
+        .map(|b| b.to_config_json(&agent.name, agent.description.as_deref()))
+        .unwrap_or_else(|| {
+            json!({
+                "spec_version": 1,
+                "name": agent.name,
+                "description": agent.description,
+            })
+        });
+    Ok(Json(json!({
+        "agent_id": agent.id,
+        "name": agent.name,
+        "sub_agent_name": conv.sub_agent_name,
+        "config": config_json,
+    })))
 }

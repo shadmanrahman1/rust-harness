@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod commands;
+pub mod mcp_serve;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;

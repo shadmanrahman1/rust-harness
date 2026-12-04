@@ -53,9 +53,9 @@ Verify every stage as it lands. Reuse the [upstream feature map](https://github.
 | V0.3 - V0.4 | Passed | Full workspace 145/145 unit+integration tests (`rh-core` 29, `rh-wire` 5, `rh-db` 13, `rh-policy` 14, `rh-pty` 27, `rh-harnesses` 24, `rh-runner` 25, `rh-server` 4, `rh-cli` 4); multi-call CLI `--version` 4/4 (`rust-harness`, `rh`, `omnigent`, `omni`); `rust-anything app replay` (6/6); `rust/scripts/v04_e2e_verify.py` + `OmnigentClient` SDK (`info`, `list_hosts`, `usage`, `sessions.create/get/fork`), live SSE no-replay + elicitation + WS 101 + restart FTS recovery all passed. |
 | V0.5 | Passed | Native Windows `x86_64-pc-windows-gnu` toolchain (`rustc 1.97.0`, `gcc 16.1.0`); `cargo build -p rh-cli` + 4 Windows aliases (`rust-harness.exe`, `rh.exe`, `omnigent.exe`, `omni.exe --version` = `0.24.0`), `cargo test --workspace` **138/138 passed on Windows** (incl. `rh-pty` 22/22 Windows Job Object `KILL_ON_JOB_CLOSE` + `rh-server` 4/4 WS attach), live Windows `rust-harness.exe server start` `/health` + `/v1/info` + `POST /v1/sessions` passed; WSL `145/145 passed`; isolated multi-CLI probes (`opencode` `run "Say ok"` -> `ok`; `doctor` reports `needs_auth` cleanly without silent fallback). |
 | V0.6 | Passed | Zero Python fallback verified (`rust/scripts/v06_upgrade_verify.py`: failing `python`/`python3`/`pip` shims + `PYTHONPATH=""`); fresh install + extended `OmnigentClient` + platform routes + restart; synthetic `v0.23.0` (`43fb65b29464`) -> `v0.24.0` (`47d3e8fc3e25`) upgrade w/ additive `omnigent_conversation_metadata` columns + zstd `CompressedText` + FTS5 search; `web/` `tsc -b` (0 errors) + `vitest run` **33,277 passed / 113 pre-existing Windows-path fixture failures across 1,657 files**; `tests/harness_bench` offline shard **145 passed / 20 skipped / 2 subprocess timeouts**. |
-| V0.7 | Passed | `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets -- -D warnings` exit 0 (0 warnings); `cargo test --workspace` **145/145 passed (WSL)** and **138/138 passed with 0 warnings (Windows native)**; release binaries built (`21.69 MB` WSL, `31.60 MB` Windows); same-platform WSL comparison & separate Windows benchmarks recorded below; private migration rehearsal passed outside the repository with verified backup/upgrade/attachments/profiles/rollback. |
-| V1.0 | Preview (`v0.24.0-preview.1`) | Reproducible clean-install demo (`rust/scripts/v1_clean_demo.py`) & `dev/lint/lint_reference_policy.py` passed; honest parity audit in [rust/MAP.md](rust/MAP.md) records **77 passed / 31 pending / 1 externally blocked**. Held at Preview until live server->runner turn dispatch, `sys_session_*` MCP delegation, and daemonized CLI `start`/`stop`/interactive wrappers land (see [rust/V1_REPORT.md](rust/V1_REPORT.md)). |
-| Private migration and cutover | Rehearsed; Cutover Held | Private online-backup rehearsal (`v0.23.0` -> `v0.24.0`), attachment byte/SHA-256 verification, profile preservation, and `v0.23.0` rollback restore all passed outside the repo; live switch held pending live runner turn execution blockers above. |
+| V0.7 | Passed | `cargo fmt --all -- --check` exit 0; `cargo clippy --workspace --all-targets -- -D warnings` exit 0 (0 warnings); `cargo test --workspace` **152/152 passed (WSL)** and **144/144 passed with 0 warnings (Windows native)**; release binaries built (`23.48 MB` WSL, `32.86 MB` Windows); same-platform WSL comparison & separate Windows benchmarks recorded below; private migration rehearsal passed outside the repository with verified backup/upgrade/attachments/profiles/rollback. |
+| V1.0 | Live Cutover Complete | `v0.24.0` release verified across `rust/scripts/{v04_e2e_verify.py,v06_upgrade_verify.py,v1_clean_demo.py}`, `dev/lint/lint_reference_policy.py`, live Codex/Antigravity/OpenCode turns, parent-child MCP delegation (`mcp-serve`), `debby-local`, and daemon `start`/`stop`; [rust/MAP.md](rust/MAP.md) records **87 passed / 21 pending / 1 externally blocked** (uninstalled optional CLIs, unauthenticated Copilot ACP, in-process SDK bridges, stubbed secondary subcommands, and macOS-only `UI-03` clearly itemized in [rust/V1_REPORT.md](rust/V1_REPORT.md)). |
+| Private migration and cutover | Complete | Fresh isolated rehearsal, historical chat continuation, quiesced pre-cutover backup, `v0.23.0` rollback check, live switch on default port `:6767` (and Windows `:16768` relay), and superseded Python tool uninstall + post-cleanup restart verification all completed outside the repo (detailed receipt kept private). |
 
 ## V0.7 Benchmarks
 
@@ -63,29 +63,29 @@ Platform measurements are kept strictly separate (see `ACCEPTANCE.md`).
 
 ### Same-Platform Comparison — WSL2 Linux (`x86_64`)
 
-Seeded SQLite corpus: `500` conversations, `5,000` `conversation_items` (`5` runs after warmup per operation). Release `rust-harness` binary size: `21.69 MB` (`22,739,608` bytes).
+Seeded SQLite corpus: `500` conversations, `5,000` `conversation_items` (`5` runs after warmup per operation). Release `rust-harness` binary size: `23.48 MB` (`24,625,072` bytes).
 
 | Metric | Python `.venv/bin/omnigent` | Rust `rust-harness` (release) | Speedup / Reduction |
 | --- | --- | --- | --- |
-| Cold CLI `--version` P50 (P95) | `2238.813 ms` (`2317.815 ms`) | `3.233 ms` (`3.363 ms`) | `~692x` faster |
-| Server boot to `/health` P50 (P95) | `13875.898 ms` (`14113.999 ms`) | `21.642 ms` (`21.701 ms`) | `~641x` faster |
-| `GET /v1/sessions?limit=50` P50 (P95) | `17.628 ms` (`18.18 ms`) | `5.137 ms` (`5.84 ms`) | `~3.4x` faster |
-| `GET /v1/sessions/{id}/items?limit=50` P50 (P95) | `4.014 ms` (`4.212 ms`) | `0.271 ms` (`0.334 ms`) | `~14.8x` faster |
-| `GET /v1/sessions?limit=20&search_query=...` P50 (P95) | `13.841 ms` (`14.033 ms`) | `3.062 ms` (`3.075 ms`) | `~4.5x` faster |
-| `POST /v1/sessions/{id}/events` P50 (P95) | `9.07 ms` (`9.417 ms`) | `0.292 ms` (`0.45 ms`) | `~31.1x` faster |
-| Memory (Idle RSS / Peak RSS) | `196.16 MB` / `212.25 MB` | `14.08 MB` / `17.47 MB` | `~92%` lower RSS |
+| Cold CLI `--version` P50 (P95) | `2280.015 ms` (`2611.235 ms`) | `4.356 ms` (`5.795 ms`) | `~523x` faster |
+| Server boot to `/health` P50 (P95) | `15752.519 ms` (`15784.463 ms`) | `21.734 ms` (`21.811 ms`) | `~725x` faster |
+| `GET /v1/sessions?limit=50` P50 (P95) | `19.437 ms` (`20.662 ms`) | `5.951 ms` (`6.753 ms`) | `~3.3x` faster |
+| `GET /v1/sessions/{id}/items?limit=50` P50 (P95) | `4.563 ms` (`4.596 ms`) | `0.348 ms` (`0.361 ms`) | `~13.1x` faster |
+| `GET /v1/sessions?limit=20&search_query=...` P50 (P95) | `15.853 ms` (`17.597 ms`) | `3.327 ms` (`3.449 ms`) | `~4.8x` faster |
+| `POST /v1/sessions/{id}/events` P50 (P95) | `11.105 ms` (`13.613 ms`) | `0.321 ms` (`0.465 ms`) | `~34.6x` faster |
+| Memory (Idle RSS / Peak RSS) | `196.16 MB` / `212.78 MB` | `14.20 MB` / `17.70 MB` | `~92%` lower RSS |
 
 ### Native Windows 11 (`x86_64-pc-windows-gnu`)
 
-Release `rust-harness.exe` binary size: `31.60 MB` (`33,130,419` bytes).
+Release `rust-harness.exe` binary size: `32.86 MB` (`34,455,964` bytes).
 
 | Metric | Rust `rust-harness.exe` (release) P50 | P95 | Mean / Stddev |
 | --- | --- | --- | --- |
-| Cold CLI `--version` | `10.186 ms` | `10.877 ms` | `10.216 ms` / `0.473 ms` |
-| Server boot to `/health` | `517.717 ms` | `523.318 ms` | `519.366 ms` / `3.472 ms` |
-| `list_sessions` | `0.797 ms` | `0.838 ms` | `0.807 ms` / `0.025 ms` |
-| `get_items` | `1.502 ms` | `1.737 ms` | `1.527 ms` / `0.122 ms` |
-| `search_fts` | `0.631 ms` | `0.69 ms` | `0.642 ms` / `0.034 ms` |
-| `post_event` | `1.025 ms` | `1.102 ms` | `1.005 ms` / `0.101 ms` |
-| Memory (Idle RSS / Peak RSS) | `12.29 MB` / `13.89 MB` | — | — |
+| Cold CLI `--version` | `10.022 ms` | `11.938 ms` | `10.608 ms` / `0.996 ms` |
+| Server boot to `/health` | `523.051 ms` | `531.726 ms` | `523.530 ms` / `4.960 ms` |
+| `list_sessions` | `10.445 ms` | `10.497 ms` | `10.375 ms` / `0.167 ms` |
+| `get_items` | `21.252 ms` | `23.286 ms` | `21.326 ms` / `1.190 ms` |
+| `search_fts` | `10.520 ms` | `13.385 ms` | `11.061 ms` / `1.302 ms` |
+| `post_event` | `10.724 ms` | `11.894 ms` | `10.835 ms` / `0.792 ms` |
+| Memory (Idle RSS / Peak RSS) | `12.38 MB` / `13.80 MB` | — | — |
 

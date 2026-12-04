@@ -16,7 +16,7 @@ use rh_core::{
 };
 use rh_pty::{ProcessSpawnOptions, run_isolated};
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 
 use crate::registry::HarnessDiagnostics;
 use crate::{
@@ -304,7 +304,10 @@ pub fn build_native_launch(
     let mut argv: Vec<String> = Vec::new();
     let mut env = opts.env_overrides.clone();
     let mut env_unset: Vec<String> = Vec::new();
-    let is_bypass = opts.permission_mode.as_deref() == Some("bypassPermissions");
+    let is_bypass = matches!(
+        opts.permission_mode.as_deref(),
+        Some("bypassPermissions" | "full-access" | "danger-full-access")
+    );
 
     match opts.kind {
         NativeCliKind::Claude => {
@@ -363,19 +366,89 @@ pub fn build_native_launch(
                     "terminal_launch_args may not contain runner-owned Codex transport token {reserved:?}"
                 )));
             }
-            if let Some(model) = pinned_model {
-                argv.extend(["-c".to_string(), format!("model=\"{model}\"")]);
-            }
-            if let Some(effort) = validated_effort.as_deref() {
-                argv.extend([
-                    "-c".to_string(),
-                    format!("model_reasoning_effort=\"{effort}\""),
-                ]);
-            }
-            if is_bypass {
-                argv.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-            } else if let Some(mode) = opts.permission_mode.as_deref().filter(|s| !s.is_empty()) {
-                argv.extend(["-a".to_string(), mode.to_string()]);
+            if opts.headless
+                && let Some(ref prompt) = opts.prompt
+            {
+                if opts.resume {
+                    let resume_id = opts
+                        .resume_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            HarnessError::InvalidPin(
+                                "resuming a codex session requires a non-empty thread/session id"
+                                    .to_string(),
+                            )
+                        })?;
+                    argv.extend([
+                        "exec".to_string(),
+                        "resume".to_string(),
+                        "--json".to_string(),
+                        "--skip-git-repo-check".to_string(),
+                    ]);
+                    if let Some(model) = pinned_model {
+                        argv.extend(["-c".to_string(), format!("model=\"{model}\"")]);
+                    }
+                    if let Some(effort) = validated_effort.as_deref() {
+                        argv.extend([
+                            "-c".to_string(),
+                            format!("model_reasoning_effort=\"{effort}\""),
+                        ]);
+                    }
+                    if is_bypass {
+                        argv.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+                    }
+                    argv.extend(opts.extra_args.clone());
+                    argv.push(resume_id.to_string());
+                    argv.push(prompt.clone());
+                } else {
+                    argv.extend([
+                        "exec".to_string(),
+                        "--json".to_string(),
+                        "--skip-git-repo-check".to_string(),
+                    ]);
+                    if let Some(model) = pinned_model {
+                        argv.extend(["-c".to_string(), format!("model=\"{model}\"")]);
+                    }
+                    if let Some(effort) = validated_effort.as_deref() {
+                        argv.extend([
+                            "-c".to_string(),
+                            format!("model_reasoning_effort=\"{effort}\""),
+                        ]);
+                    }
+                    if let Some(ref cwd) = opts.cwd {
+                        argv.extend(["-C".to_string(), cwd.to_string_lossy().into_owned()]);
+                    }
+                    if is_bypass {
+                        argv.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+                    } else {
+                        argv.extend(["-s".to_string(), "workspace-write".to_string()]);
+                    }
+                    argv.extend(opts.extra_args.clone());
+                    argv.push(prompt.clone());
+                }
+            } else {
+                if let Some(model) = pinned_model {
+                    argv.extend(["-c".to_string(), format!("model=\"{model}\"")]);
+                }
+                if let Some(effort) = validated_effort.as_deref() {
+                    argv.extend([
+                        "-c".to_string(),
+                        format!("model_reasoning_effort=\"{effort}\""),
+                    ]);
+                }
+                if is_bypass {
+                    argv.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+                } else if let Some(mode) = opts.permission_mode.as_deref().filter(|s| !s.is_empty())
+                {
+                    argv.extend(["-a".to_string(), mode.to_string()]);
+                }
+                if opts.resume
+                    && let Some(ref id) = opts.resume_id
+                {
+                    argv.extend(["resume".to_string(), id.clone()]);
+                }
+                argv.extend(opts.extra_args.clone());
             }
             if let Some(ref bridge) = opts.bridge_dir {
                 env.insert(
@@ -391,35 +464,53 @@ pub fn build_native_launch(
                 "HARNESS_CODEX_NATIVE_REQUEST_SESSION_ID".to_string(),
                 opts.session_id.clone(),
             );
-            if opts.resume
-                && let Some(ref id) = opts.resume_id
-            {
-                argv.extend(["resume".to_string(), id.clone()]);
-            }
-            argv.extend(opts.extra_args.clone());
-            if opts.headless
-                && let Some(ref prompt) = opts.prompt
-            {
-                argv.extend(["exec".to_string(), "--json".to_string(), prompt.clone()]);
-            }
         }
         NativeCliKind::OpenCode => {
-            let port = opts.server_port.unwrap_or(4096);
-            argv.extend([
-                "serve".to_string(),
-                "--hostname".to_string(),
-                "127.0.0.1".to_string(),
-                "--port".to_string(),
-                port.to_string(),
-                "--stdio".to_string(),
-            ]);
-            argv.extend(opts.extra_args.clone());
-            for key in OPENCODE_ENV_DENYLIST {
-                env_unset.push((*key).to_string());
-            }
-            if let Some(ref secret) = opts.auth_secret {
-                env.insert("OPENCODE_PASSWORD".to_string(), secret.clone());
-                env.insert("OPENCODE_SERVER_PASSWORD".to_string(), secret.clone());
+            if opts.headless
+                && opts.server_port.is_none()
+                && let Some(ref prompt) = opts.prompt
+            {
+                argv.extend([
+                    "run".to_string(),
+                    "--standalone".to_string(),
+                    "--format".to_string(),
+                    "json".to_string(),
+                ]);
+                if let Some(model) = pinned_model {
+                    argv.extend(["-m".to_string(), model.to_string()]);
+                }
+                if opts.resume
+                    && let Some(ref id) = opts.resume_id
+                    && !id.trim().is_empty()
+                {
+                    argv.extend(["-s".to_string(), id.clone()]);
+                }
+                if is_bypass {
+                    argv.push("--auto".to_string());
+                }
+                argv.extend(opts.extra_args.clone());
+                argv.push(prompt.clone());
+            } else {
+                let port = opts.server_port.unwrap_or(4096);
+                argv.extend([
+                    "serve".to_string(),
+                    "--hostname".to_string(),
+                    "127.0.0.1".to_string(),
+                    "--port".to_string(),
+                    port.to_string(),
+                    "--stdio".to_string(),
+                ]);
+                argv.extend(opts.extra_args.clone());
+                for key in OPENCODE_ENV_DENYLIST {
+                    env_unset.push((*key).to_string());
+                }
+                if let Some(ref secret) = opts.auth_secret {
+                    env.insert("OPENCODE_PASSWORD".to_string(), secret.clone());
+                    env.insert("OPENCODE_SERVER_PASSWORD".to_string(), secret.clone());
+                }
+                if let Some(model) = pinned_model {
+                    env.insert("OPENCODE_MODEL".to_string(), model.to_string());
+                }
             }
             if let Some(ref bridge) = opts.bridge_dir {
                 env.insert(
@@ -438,9 +529,6 @@ pub fn build_native_launch(
                     "XDG_CONFIG_HOME".to_string(),
                     bridge.join("xdg-config").to_string_lossy().into_owned(),
                 );
-            }
-            if let Some(model) = pinned_model {
-                env.insert("OPENCODE_MODEL".to_string(), model.to_string());
             }
         }
         NativeCliKind::Pi => {
@@ -512,9 +600,21 @@ pub fn build_native_launch(
                 argv.extend(["--model".to_string(), model.to_string()]);
             }
             if let Some(effort) = validated_effort.as_deref() {
+                argv.extend(["--effort".to_string(), effort.to_string()]);
                 env.insert("AGY_REASONING_EFFORT".to_string(), effort.to_string());
             }
-            if (is_bypass || opts.headless)
+            if opts.headless
+                && opts.prompt.is_some()
+                && !opts
+                    .extra_args
+                    .iter()
+                    .any(|a| a == "--output-format" || a.starts_with("--output-format="))
+            {
+                argv.extend(["--output-format".to_string(), "stream-json".to_string()]);
+            }
+            if opts.permission_mode.as_deref() == Some("accept-edits") && !is_bypass {
+                argv.extend(["--mode".to_string(), "accept-edits".to_string()]);
+            } else if (is_bypass || opts.headless)
                 && !opts
                     .extra_args
                     .iter()
@@ -523,6 +623,11 @@ pub fn build_native_launch(
                 argv.push("--dangerously-skip-permissions".to_string());
             }
             argv.extend(opts.extra_args.clone());
+            if opts.headless
+                && let Some(ref prompt) = opts.prompt
+            {
+                argv.extend(["-p".to_string(), prompt.clone()]);
+            }
         }
         NativeCliKind::Cursor => {
             if let Some(model) = pinned_model {
@@ -649,6 +754,7 @@ pub fn build_native_launch(
 pub struct NativeStreamParser {
     pub kind: NativeCliKind,
     pub response_text: String,
+    pub external_session_id: Option<String>,
     pub reported_model: Option<String>,
     pub reported_effort: Option<String>,
     pub usage: Option<HarnessUsage>,
@@ -661,6 +767,7 @@ impl NativeStreamParser {
         Self {
             kind,
             response_text: String::new(),
+            external_session_id: None,
             reported_model: None,
             reported_effort: None,
             usage: None,
@@ -716,6 +823,18 @@ impl NativeStreamParser {
             return;
         };
 
+        if let Some(ext_id) = obj
+            .get("thread_id")
+            .or_else(|| obj.get("conversation_id"))
+            .or_else(|| obj.get("sessionID"))
+            .or_else(|| obj.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.external_session_id = Some(ext_id.to_string());
+        }
+
         // Top-level model/effort echoes present across multiple dialects.
         let direct_model = obj
             .get("model")
@@ -735,11 +854,181 @@ impl NativeStreamParser {
             .or_else(|| obj.get("thinkingLevel").and_then(|v| v.as_str()));
         self.note_effort(direct_effort, out);
 
-        // Codex app-server / `codex exec --json` events (`method` or `type`).
+        // Codex app-server / `codex exec --json` events, OpenCode `run --format json`, Agy `stream-json`.
         let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let ev_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let agy_event = obj.get("event").and_then(|v| v.as_str()).unwrap_or("");
 
         match (self.kind, method, ev_type) {
+            (NativeCliKind::Codex, _, "thread.started") => {
+                if let Some(tid) = obj
+                    .get("thread_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.external_session_id = Some(tid.to_string());
+                }
+            }
+            (NativeCliKind::Codex, _, "item.started") => {
+                if let Some(item) = obj.get("item").and_then(|v| v.as_object()) {
+                    let call_id = item.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match item_type {
+                        "command_execution" => {
+                            let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(ref cid) = call_id {
+                                self.seen_tools.insert(cid.clone());
+                            }
+                            out.push(HarnessEvent::ToolCallStart {
+                                call_id,
+                                name: "command_execution".to_string(),
+                                args: json!({ "command": cmd }),
+                                internally_executed: true,
+                            });
+                        }
+                        "mcp_tool_call" => {
+                            let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                            let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp");
+                            let full_name = if server.is_empty() {
+                                tool.to_string()
+                            } else {
+                                format!("{server}/{tool}")
+                            };
+                            if let Some(ref cid) = call_id {
+                                self.seen_tools.insert(cid.clone());
+                            }
+                            out.push(HarnessEvent::ToolCallStart {
+                                call_id,
+                                name: full_name,
+                                args: item.get("arguments").cloned().unwrap_or(JsonValue::Null),
+                                internally_executed: true,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (NativeCliKind::Codex, _, "item.completed") => {
+                if let Some(item) = obj.get("item").and_then(|v| v.as_object()) {
+                    let call_id = item.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match item_type {
+                        "agent_message" => {
+                            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                                if !self.response_text.is_empty() && !text.is_empty() {
+                                    self.response_text.push('\n');
+                                }
+                                self.response_text.push_str(text);
+                                out.push(HarnessEvent::TextDelta {
+                                    text: text.to_string(),
+                                });
+                            }
+                        }
+                        "reasoning" => {
+                            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                                out.push(HarnessEvent::ReasoningDelta {
+                                    delta: text.to_string(),
+                                });
+                            }
+                        }
+                        "command_execution" => {
+                            let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                            let unseen = call_id
+                                .as_ref()
+                                .map(|cid| self.seen_tools.insert(cid.clone()))
+                                .unwrap_or(true);
+                            if unseen {
+                                out.push(HarnessEvent::ToolCallStart {
+                                    call_id: call_id.clone(),
+                                    name: "command_execution".to_string(),
+                                    args: json!({ "command": cmd }),
+                                    internally_executed: true,
+                                });
+                            }
+                            let exit_code =
+                                item.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                            out.push(HarnessEvent::ToolCallResult {
+                                call_id,
+                                name: "command_execution".to_string(),
+                                success: exit_code == 0,
+                                output: item
+                                    .get("aggregated_output")
+                                    .cloned()
+                                    .unwrap_or(JsonValue::Null),
+                            });
+                        }
+                        "mcp_tool_call" => {
+                            let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                            let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp");
+                            let full_name = if server.is_empty() {
+                                tool.to_string()
+                            } else {
+                                format!("{server}/{tool}")
+                            };
+                            let unseen = call_id
+                                .as_ref()
+                                .map(|cid| self.seen_tools.insert(cid.clone()))
+                                .unwrap_or(true);
+                            if unseen {
+                                out.push(HarnessEvent::ToolCallStart {
+                                    call_id: call_id.clone(),
+                                    name: full_name.clone(),
+                                    args: item.get("arguments").cloned().unwrap_or(JsonValue::Null),
+                                    internally_executed: true,
+                                });
+                            }
+                            let failed = item.get("error").is_some_and(|e| !e.is_null());
+                            out.push(HarnessEvent::ToolCallResult {
+                                call_id,
+                                name: full_name,
+                                success: !failed,
+                                output: item
+                                    .get("result")
+                                    .cloned()
+                                    .or_else(|| item.get("error").cloned())
+                                    .unwrap_or(JsonValue::Null),
+                            });
+                        }
+                        "file_change" => {
+                            out.push(HarnessEvent::ToolCallStart {
+                                call_id: call_id.clone(),
+                                name: "file_change".to_string(),
+                                args: item.get("changes").cloned().unwrap_or(JsonValue::Null),
+                                internally_executed: true,
+                            });
+                            out.push(HarnessEvent::ToolCallResult {
+                                call_id,
+                                name: "file_change".to_string(),
+                                success: item.get("status").and_then(|v| v.as_str())
+                                    != Some("failed"),
+                                output: item.get("changes").cloned().unwrap_or(JsonValue::Null),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (NativeCliKind::Codex, _, "turn.completed") => {
+                if let Some(u) = parse_usage_object(obj.get("usage")) {
+                    self.usage = Some(u.clone());
+                    out.push(HarnessEvent::UsageUpdate {
+                        context_window: None,
+                        usage: Some(u),
+                    });
+                }
+            }
+            (NativeCliKind::Codex, _, "turn.failed") => {
+                let msg = obj
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("codex turn failed");
+                out.push(HarnessEvent::Error {
+                    message: msg.to_string(),
+                    retryable: false,
+                });
+            }
             (NativeCliKind::Codex, "item/agentMessage/delta", _) => {
                 if let Some(delta) = obj
                     .get("params")
@@ -780,6 +1069,90 @@ impl NativeStreamParser {
                             usage: Some(u),
                         });
                     }
+                }
+            }
+            (NativeCliKind::OpenCode, _, "text") => {
+                if let Some(part) = obj.get("part").and_then(|p| p.as_object())
+                    && let Some(text) = part.get("text").and_then(|v| v.as_str())
+                {
+                    self.response_text.push_str(text);
+                    out.push(HarnessEvent::TextDelta {
+                        text: text.to_string(),
+                    });
+                }
+            }
+            (NativeCliKind::OpenCode, _, "reasoning") => {
+                if let Some(part) = obj.get("part").and_then(|p| p.as_object())
+                    && let Some(text) = part.get("text").and_then(|v| v.as_str())
+                {
+                    out.push(HarnessEvent::ReasoningDelta {
+                        delta: text.to_string(),
+                    });
+                }
+            }
+            (NativeCliKind::OpenCode, _, "tool_use") => {
+                if let Some(part) = obj.get("part").and_then(|p| p.as_object()) {
+                    let call_id = part
+                        .get("callID")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let tool = part
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool")
+                        .to_string();
+                    let state = part.get("state").and_then(|s| s.as_object());
+                    let input = state
+                        .and_then(|s| s.get("input"))
+                        .cloned()
+                        .unwrap_or(JsonValue::Null);
+                    let unseen = call_id
+                        .as_ref()
+                        .map(|cid| self.seen_tools.insert(cid.clone()))
+                        .unwrap_or(true);
+                    if unseen {
+                        out.push(HarnessEvent::ToolCallStart {
+                            call_id: call_id.clone(),
+                            name: tool.clone(),
+                            args: input,
+                            internally_executed: true,
+                        });
+                    }
+                    if let Some(st) = state
+                        && let Some(status) = st.get("status").and_then(|v| v.as_str())
+                        && matches!(status, "completed" | "error")
+                    {
+                        out.push(HarnessEvent::ToolCallResult {
+                            call_id,
+                            name: tool,
+                            success: status == "completed",
+                            output: st.get("output").cloned().unwrap_or(JsonValue::Null),
+                        });
+                    }
+                }
+            }
+            (NativeCliKind::OpenCode, _, "step_finish") => {
+                if let Some(part) = obj.get("part").and_then(|p| p.as_object())
+                    && let Some(tokens) = part.get("tokens").and_then(|t| t.as_object())
+                {
+                    let input = tokens.get("input").and_then(|v| v.as_u64());
+                    let output = tokens.get("output").and_then(|v| v.as_u64());
+                    let cache = tokens.get("cache").and_then(|c| c.as_object());
+                    let cache_read = cache.and_then(|c| c.get("read")).and_then(|v| v.as_u64());
+                    let cache_write = cache.and_then(|c| c.get("write")).and_then(|v| v.as_u64());
+                    let u = HarnessUsage {
+                        input_tokens: input,
+                        output_tokens: output,
+                        total_tokens: input.zip(output).map(|(i, o)| i + o),
+                        cache_read_input_tokens: cache_read,
+                        cache_creation_input_tokens: cache_write,
+                        model: self.reported_model.clone(),
+                    };
+                    self.usage = Some(u.clone());
+                    out.push(HarnessEvent::UsageUpdate {
+                        context_window: None,
+                        usage: Some(u),
+                    });
                 }
             }
             (NativeCliKind::OpenCode, _, "session.text.delta") => {
@@ -970,6 +1343,129 @@ impl NativeStreamParser {
                     });
                 }
             }
+            (NativeCliKind::Antigravity, _, _) if !agy_event.is_empty() => match agy_event {
+                "init" => {
+                    if let Some(init) = obj.get("init").and_then(|v| v.as_object()) {
+                        self.note_model(init.get("model").and_then(|v| v.as_str()), out);
+                    }
+                }
+                "step_update" => {
+                    if let Some(su) = obj.get("step_update").and_then(|v| v.as_object()) {
+                        if let Some(cid) = su
+                            .get("conversation_id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.external_session_id = Some(cid.to_string());
+                        }
+                        if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
+                            self.response_text.push_str(delta);
+                            out.push(HarnessEvent::TextDelta {
+                                text: delta.to_string(),
+                            });
+                        }
+                        if let Some(thinking) = su.get("thinking_delta").and_then(|v| v.as_str()) {
+                            out.push(HarnessEvent::ReasoningDelta {
+                                delta: thinking.to_string(),
+                            });
+                        }
+                        if let Some(tool_calls) = su.get("tool_calls").and_then(|v| v.as_array()) {
+                            for tc in tool_calls {
+                                if let Some(tc_obj) = tc.as_object() {
+                                    let call_id = tc_obj
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    let name = tc_obj
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("tool")
+                                        .to_string();
+                                    let unseen = call_id
+                                        .as_ref()
+                                        .map(|cid| self.seen_tools.insert(cid.clone()))
+                                        .unwrap_or(true);
+                                    if unseen {
+                                        out.push(HarnessEvent::ToolCallStart {
+                                            call_id: call_id.clone(),
+                                            name: name.clone(),
+                                            args: tc_obj
+                                                .get("args")
+                                                .or_else(|| tc_obj.get("arguments"))
+                                                .cloned()
+                                                .unwrap_or(JsonValue::Null),
+                                            internally_executed: true,
+                                        });
+                                    }
+                                    if let Some(resp) = tc_obj.get("result") {
+                                        out.push(HarnessEvent::ToolCallResult {
+                                            call_id,
+                                            name,
+                                            success: true,
+                                            output: resp.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(u) = parse_usage_object(su.get("usage")) {
+                            self.usage = Some(u.clone());
+                            out.push(HarnessEvent::UsageUpdate {
+                                context_window: None,
+                                usage: Some(u),
+                            });
+                        }
+                    }
+                }
+                "result" => {
+                    if let Some(res) = obj.get("result").and_then(|v| v.as_object()) {
+                        if let Some(cid) = res
+                            .get("conversation_id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.external_session_id = Some(cid.to_string());
+                        }
+                        if let Some(err) = res
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            out.push(HarnessEvent::Error {
+                                message: err.to_string(),
+                                retryable: false,
+                            });
+                        } else if let Some(resp) = res
+                            .get("response")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if self.response_text.is_empty() {
+                                self.response_text.push_str(resp);
+                                out.push(HarnessEvent::TextDelta {
+                                    text: resp.to_string(),
+                                });
+                            } else if resp.trim() != self.response_text.trim()
+                                && let Some(suffix) = resp.strip_prefix(&self.response_text)
+                                && !suffix.trim().is_empty()
+                            {
+                                self.response_text.push_str(suffix);
+                                out.push(HarnessEvent::TextDelta {
+                                    text: suffix.to_string(),
+                                });
+                            }
+                        }
+                        if let Some(u) = parse_usage_object(res.get("usage")) {
+                            self.usage = Some(u.clone());
+                            out.push(HarnessEvent::UsageUpdate {
+                                context_window: None,
+                                usage: Some(u),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
             _ => {
                 // Generic JSON event handling for all 12 CLIs (`text`, `delta`, `error`, `usage`).
                 if ev_type == "error" {
@@ -1030,6 +1526,7 @@ fn parse_usage_object(val: Option<&JsonValue>) -> Option<HarnessUsage> {
         .and_then(|v| v.as_u64());
     let cache_read_input_tokens = obj
         .get("cache_read_input_tokens")
+        .or_else(|| obj.get("cached_input_tokens"))
         .or_else(|| obj.get("cachedReadTokens"))
         .and_then(|v| v.as_u64());
     let cache_creation_input_tokens = obj
@@ -1241,6 +1738,7 @@ impl HarnessAdapter for NativeCliAdapter {
             let mut receipt = HarnessTurnReceipt::from_request(req);
             receipt.exit_code = Some(raw.exit_code);
             receipt.response_text = parser.response_text.clone();
+            receipt.external_session_id = parser.external_session_id.clone();
             receipt.events = parser.events.clone();
             receipt.usage = parser.usage.clone();
 
@@ -1571,5 +2069,135 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--model", "claude-sonnet-4-xhigh"])
         );
+    }
+
+    #[tokio::test]
+    async fn parses_real_codex_opencode_and_agy_json_streams_with_external_ids() {
+        // 1. Codex `exec --json` & `exec resume`
+        let codex_stdout = concat!(
+            "{\"type\":\"thread.started\",\"thread_id\":\"019d7001-0000-7000-8000-000000000001\"}\n",
+            "{\"type\":\"turn.started\"}\n",
+            "{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"ls\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"ls\",\"exit_code\":0,\"aggregated_output\":\"a.txt\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"agent_message\",\"text\":\"codex ok\"}}\n",
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"cached_input_tokens\":4,\"output_tokens\":2}}\n"
+        );
+        let codex_runner = Arc::new(MockNativeTurnRunner::with_output(codex_stdout, "", 0));
+        let codex_adapter =
+            NativeCliAdapter::with_runner(NativeCliKind::Codex, codex_runner.clone());
+        let mut codex_req = HarnessLaunchRequest::new("codex-native", "check files")
+            .with_cwd("/tmp/work")
+            .with_model_pin("gpt-5.4", None)
+            .unwrap();
+        codex_req.permission_mode = Some("full-access".to_string());
+        let codex_receipt = codex_adapter.run_turn(&codex_req).await.unwrap();
+        assert_eq!(codex_receipt.response_text, "codex ok");
+        assert_eq!(
+            codex_receipt.external_session_id.as_deref(),
+            Some("019d7001-0000-7000-8000-000000000001")
+        );
+        assert_eq!(
+            codex_receipt.usage.as_ref().and_then(|u| u.input_tokens),
+            Some(10)
+        );
+        assert_eq!(
+            codex_receipt
+                .usage
+                .as_ref()
+                .and_then(|u| u.cache_read_input_tokens),
+            Some(4)
+        );
+        let recorded = codex_runner.recorded();
+        assert!(
+            recorded[0]
+                .argv
+                .starts_with(&["exec".to_string(), "--json".to_string()])
+        );
+        assert!(
+            recorded[0]
+                .argv
+                .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string())
+        );
+
+        // Resume omits -C and uses `exec resume <id> <prompt>`
+        let mut codex_resume_opts =
+            NativeLaunchOptions::from_request(NativeCliKind::Codex, &codex_req);
+        codex_resume_opts.resume = true;
+        codex_resume_opts.resume_id = codex_receipt.external_session_id.clone();
+        let codex_resume_cmd = build_native_launch(&codex_resume_opts).unwrap();
+        assert!(
+            codex_resume_cmd
+                .argv
+                .starts_with(&["exec".to_string(), "resume".to_string()])
+        );
+        assert!(!codex_resume_cmd.argv.contains(&"-C".to_string()));
+        assert!(!codex_resume_cmd.argv.contains(&"-s".to_string()));
+
+        // 2. OpenCode `run --standalone --format json`
+        let oc_stdout = concat!(
+            "{\"type\":\"step_start\",\"sessionID\":\"ses_oc_123\"}\n",
+            "{\"type\":\"text\",\"sessionID\":\"ses_oc_123\",\"part\":{\"type\":\"text\",\"text\":\"opencode ok\"}}\n",
+            "{\"type\":\"step_finish\",\"sessionID\":\"ses_oc_123\",\"part\":{\"tokens\":{\"input\":50,\"output\":5,\"cache\":{\"read\":12,\"write\":0}}}}\n"
+        );
+        let oc_runner = Arc::new(MockNativeTurnRunner::with_output(oc_stdout, "", 0));
+        let oc_adapter = NativeCliAdapter::with_runner(NativeCliKind::OpenCode, oc_runner.clone());
+        let oc_req = HarnessLaunchRequest::new("opencode-native", "hi")
+            .with_model_pin("opencode/deepseek-v4.1-flash-free", None)
+            .unwrap();
+        let oc_receipt = oc_adapter.run_turn(&oc_req).await.unwrap();
+        assert_eq!(oc_receipt.response_text, "opencode ok");
+        assert_eq!(
+            oc_receipt.external_session_id.as_deref(),
+            Some("ses_oc_123")
+        );
+        assert_eq!(
+            oc_receipt.usage.as_ref().and_then(|u| u.input_tokens),
+            Some(50)
+        );
+        let oc_cmd = &oc_runner.recorded()[0];
+        assert!(
+            oc_cmd
+                .argv
+                .starts_with(&["run".to_string(), "--standalone".to_string()])
+        );
+        assert!(oc_cmd.argv.windows(2).any(|w| w == ["--format", "json"]));
+
+        // 3. Antigravity `agy --output-format stream-json --effort low -p <prompt>`
+        let agy_stdout = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"24d2574f-53eb-42b8-bf94-ccbad5f77e15\",\"init\":{\"model\":\"Gemini 4 Hydrogen (Low)\",\"permission_mode\":\"always-proceed\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"24d2574f-53eb-42b8-bf94-ccbad5f77e15\",\"step_type\":\"agent_response\",\"text_delta\":\"agy \",\"usage\":{\"inputTokens\":20,\"outputTokens\":1}}}\n",
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"24d2574f-53eb-42b8-bf94-ccbad5f77e15\",\"status\":\"SUCCESS\",\"response\":\"agy ok\",\"usage\":{\"inputTokens\":20,\"outputTokens\":2,\"cachedReadTokens\":5}}}\n"
+        );
+        let agy_runner = Arc::new(MockNativeTurnRunner::with_output(agy_stdout, "", 0));
+        let agy_adapter =
+            NativeCliAdapter::with_runner(NativeCliKind::Antigravity, agy_runner.clone());
+        let agy_req = HarnessLaunchRequest::new("antigravity-native", "hello")
+            .with_model_pin("Gemini 4 Hydrogen (Low)", None)
+            .unwrap()
+            .with_effort_pin("low")
+            .unwrap();
+        let agy_receipt = agy_adapter.run_turn(&agy_req).await.unwrap();
+        assert_eq!(agy_receipt.response_text, "agy ok");
+        assert_eq!(agy_receipt.model_status, ReportedIdentityStatus::Confirmed);
+        assert_eq!(
+            agy_receipt.external_session_id.as_deref(),
+            Some("24d2574f-53eb-42b8-bf94-ccbad5f77e15")
+        );
+        assert_eq!(
+            agy_receipt
+                .usage
+                .as_ref()
+                .and_then(|u| u.cache_read_input_tokens),
+            Some(5)
+        );
+        let agy_cmd = &agy_runner.recorded()[0];
+        assert!(
+            agy_cmd
+                .argv
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
+        assert!(agy_cmd.argv.windows(2).any(|w| w == ["--effort", "low"]));
+        assert!(agy_cmd.argv.windows(2).any(|w| w == ["-p", "hello"]));
     }
 }

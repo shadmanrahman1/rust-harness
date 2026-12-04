@@ -128,6 +128,17 @@ impl ServerConfig {
 
 /// Detect `omnigent/server/static/web-ui` relative to current dir or executable if present.
 pub fn detect_default_web_ui_dir() -> Option<PathBuf> {
+    for env_key in ["RH_WEB_UI_DIR", "OMNIGENT_WEB_UI_DIR"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.join("index.html").is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
     let candidates = [
         PathBuf::from("omnigent/server/static/web-ui"),
         PathBuf::from("../omnigent/server/static/web-ui"),
@@ -141,9 +152,23 @@ pub fn detect_default_web_ui_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        let beside = parent.join("web-ui");
-        if beside.join("index.html").is_file() {
-            return Some(beside);
+        for rel in ["web-ui", "../share/rust-harness/web-ui"] {
+            let p = parent.join(rel);
+            if p.join("index.html").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".local/share/rust-harness/web-ui");
+        if p.join("index.html").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local_app_data).join("rust-harness/web-ui");
+        if p.join("index.html").is_file() {
+            return Some(p);
         }
     }
     None

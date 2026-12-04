@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod error;
+pub mod live_runner;
 pub mod routes_core;
 pub mod routes_platform;
 pub mod routes_resources;
@@ -65,6 +66,9 @@ pub async fn serve(config: ServerConfig) -> ServerResult<()> {
 
 /// Serve `rh-server` on an already-bound [`TcpListener`].
 pub async fn serve_on_listener(listener: TcpListener, state: Arc<AppState>) -> ServerResult<()> {
+    if let Ok(local_addr) = listener.local_addr() {
+        *state.bound_addr.write().await = Some(local_addr.to_string());
+    }
     let router = build_router(state);
     axum::serve(listener, router).await?;
     Ok(())

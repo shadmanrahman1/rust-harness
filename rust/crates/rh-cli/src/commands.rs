@@ -1,6 +1,8 @@
 //! Command execution handlers for `rh-cli` (zero Python fallback).
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rh_core::{
@@ -15,11 +17,11 @@ use rh_server::{ServerConfig, detect_default_web_ui_dir, serve};
 use serde_json::{Value as JsonValue, json};
 
 use crate::cli::{
-    AgentAction, Cli, CliBrand, Commands, ConfigAction, DebugAction, HostAction, NativeLaunchArgs,
-    ServerAction, ServerStartArgs, SessionAction,
+    AgentAction, Cli, CliBrand, Commands, ConfigAction, DebugAction, ExtensionsAction, HostAction,
+    NativeLaunchArgs, ServerAction, ServerStartArgs, SessionAction,
 };
 
-const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:6768";
+const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:6767";
 
 /// Execute the parsed CLI command against `brand`.
 pub async fn execute(cli: Cli, brand: CliBrand) -> Result<()> {
@@ -37,6 +39,16 @@ pub async fn execute(cli: Cli, brand: CliBrand) -> Result<()> {
     let server_url = cli
         .server
         .clone()
+        .or_else(|| {
+            std::env::var("RH_SERVER_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("OMNIGENT_SERVER_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
     let database_uri = cli.database_uri.clone();
     let config_home = cli.config_home.clone();
@@ -91,28 +103,27 @@ pub async fn execute(cli: Cli, brand: CliBrand) -> Result<()> {
             start_server(args, database_uri, config_home, data_dir).await?;
         }
         Commands::Server { action } => match action.unwrap_or(ServerAction::Status) {
-            ServerAction::Start(args) => {
+            ServerAction::Start(mut args) => {
+                if !args.background {
+                    args.foreground = true;
+                }
                 start_server(args, database_uri, config_home, data_dir).await?;
             }
             ServerAction::Stop => {
-                println!(
-                    "Server stop requested for {server_url} (send SIGTERM/SIGINT to active server process)."
-                );
+                stop_server(&path_opts, &server_url).await?;
             }
             ServerAction::Status => {
                 check_server_status(&server_url).await?;
             }
         },
         Commands::Stop => {
-            println!(
-                "Local stop signal acknowledged (isolated mode does not touch external runtimes)."
-            );
+            stop_server(&path_opts, &server_url).await?;
         }
         Commands::Status => {
             check_server_status(&server_url).await?;
         }
         Commands::Host { action } => {
-            handle_host(action, &path_opts)?;
+            handle_host(action, &path_opts, &server_url).await?;
         }
         Commands::HostServiceEntry => {
             let paths = resolve_paths(&path_opts)?;
@@ -120,6 +131,9 @@ pub async fn execute(cli: Cli, brand: CliBrand) -> Result<()> {
             let ident = HostDaemon::load_or_create_identity(&ident_path, Some("local"))?;
             let daemon = HostDaemon::new(ident, &paths.data_dir, Some(server_url.clone()))?;
             println!("{}", serde_json::to_string_pretty(&daemon.status(None))?);
+        }
+        Commands::McpServe { server, session_id } => {
+            crate::mcp_serve::run_mcp_serve(&server, &session_id).await?;
         }
         Commands::Agent { action } => {
             handle_agent(action, &server_url).await?;
@@ -189,14 +203,31 @@ pub async fn execute(cli: Cli, brand: CliBrand) -> Result<()> {
             }
             DebugAction::Logs => {
                 let paths = resolve_paths(&path_opts)?;
-                println!("Logs directory: {}", paths.data_dir.join("logs").display());
+                let log_dir = paths.data_dir.join("logs");
+                let log_file = log_dir.join("server.log");
+                println!("Logs directory: {}", log_dir.display());
+                if log_file.is_file()
+                    && let Ok(text) = std::fs::read_to_string(&log_file)
+                {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = lines.len().saturating_sub(30);
+                    for line in &lines[start..] {
+                        println!("{line}");
+                    }
+                }
             }
         },
-        Commands::Setup
-        | Commands::Login
-        | Commands::Cloud { .. }
+        Commands::Setup => {
+            handle_setup(&path_opts, database_uri.as_deref())?;
+        }
+        Commands::Login => {
+            handle_login(&path_opts, &server_url).await?;
+        }
+        Commands::Extensions { action } => {
+            handle_extensions(action.unwrap_or(ExtensionsAction::List), &path_opts)?;
+        }
+        Commands::Cloud { .. }
         | Commands::Sandbox { .. }
-        | Commands::Extensions { .. }
         | Commands::Integration { .. }
         | Commands::Upgrade
         | Commands::Uninstall
@@ -230,7 +261,122 @@ async fn start_server(
     config_home: Option<PathBuf>,
     data_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let web_ui_dir = args.web_ui_dir.or_else(detect_default_web_ui_dir);
+    let web_ui_dir = args.web_ui_dir.clone().or_else(detect_default_web_ui_dir);
+    let path_opts = ResolvePathOptions {
+        config_home_override: config_home.clone(),
+        data_dir_override: data_dir.clone(),
+        ..Default::default()
+    };
+    let paths = resolve_paths(&path_opts)?;
+    std::fs::create_dir_all(&paths.data_dir)?;
+    let pid_file = paths.data_dir.join("server.pid");
+
+    if !args.foreground {
+        let probe_host = if args.host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            args.host.as_str()
+        };
+        let health_url = format!("http://{}:{}/health", probe_host, args.port);
+        let probe_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(800))
+            .build()?;
+        if let Ok(resp) = probe_client.get(&health_url).send().await
+            && resp.status().is_success()
+        {
+            println!(
+                "Rust Harness server already running at http://{probe_host}:{}",
+                args.port
+            );
+            return Ok(());
+        }
+
+        let logs_dir = paths.data_dir.join("logs");
+        std::fs::create_dir_all(&logs_dir)?;
+        let log_path = logs_dir.join("server.log");
+        let log_out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .with_context(|| format!("failed to open server log at {}", log_path.display()))?;
+        let log_err = log_out.try_clone()?;
+
+        let exe = std::env::current_exe().context("failed to locate current executable")?;
+        let mut cmd = Command::new(&exe);
+        if let Some(ref db_uri) = database_uri {
+            cmd.arg("--database-uri").arg(db_uri);
+        }
+        if let Some(ref ch) = config_home {
+            cmd.arg("--config-home").arg(ch);
+        }
+        if let Some(ref dd) = data_dir {
+            cmd.arg("--data-dir").arg(dd);
+        }
+        cmd.args(["server", "start", "--foreground", "--host"])
+            .arg(&args.host)
+            .args([
+                "--port",
+                &args.port.to_string(),
+                "--no-open",
+                "--non-interactive",
+            ]);
+        if !args.base_path.is_empty() {
+            cmd.args(["--base-path", &args.base_path]);
+        }
+        if let Some(ref wud) = web_ui_dir {
+            cmd.arg("--web-ui-dir").arg(wud);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn server daemon {}", exe.display()))?;
+        let pid = child.id();
+        std::fs::write(&pid_file, format!("{pid}\n"))?;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                let _ = std::fs::remove_file(&pid_file);
+                bail!(
+                    "server daemon exited early with status {status}; see {}",
+                    log_path.display()
+                );
+            }
+            if let Ok(resp) = probe_client.get(&health_url).send().await
+                && resp.status().is_success()
+            {
+                println!(
+                    "Rust Harness server started at http://{probe_host}:{} (pid {pid})",
+                    args.port
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        bail!(
+            "timed out waiting for Rust Harness server at {health_url}; see {}",
+            log_path.display()
+        );
+    }
+
+    std::fs::write(&pid_file, format!("{}\n", std::process::id()))?;
     let cfg = ServerConfig {
         host: args.host,
         port: args.port,
@@ -246,7 +392,62 @@ async fn start_server(
             .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
             .unwrap_or(false),
     };
-    serve(cfg).await.map_err(|e| anyhow::anyhow!("{e}"))
+    let res = serve(cfg).await.map_err(|e| anyhow::anyhow!("{e}"));
+    let _ = std::fs::remove_file(&pid_file);
+    res
+}
+
+async fn stop_server(path_opts: &ResolvePathOptions, server_url: &str) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    let pid_file = paths.data_dir.join("server.pid");
+    if let Ok(raw) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = raw.trim().parse::<u32>()
+    {
+        terminate_pid_gracefully(pid);
+        let _ = std::fs::remove_file(&pid_file);
+        println!("Stopped Rust Harness server (pid {pid}).");
+        return Ok(());
+    }
+
+    let health_url = format!("{}/health", server_url.trim_end_matches('/'));
+    let probe = reqwest::Client::builder()
+        .timeout(Duration::from_millis(800))
+        .build()?;
+    if probe.get(&health_url).send().await.is_ok() {
+        bail!(
+            "server is reachable at {server_url} but no PID file was found at {}",
+            pid_file.display()
+        );
+    }
+    println!("No running Rust Harness server found.");
+    Ok(())
+}
+
+fn terminate_pid_gracefully(pid: u32) {
+    #[cfg(unix)]
+    {
+        let pid_s = pid.to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid_s]).status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let alive = Command::new("kill")
+                .args(["-0", &pid_s])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = Command::new("kill").args(["-KILL", &pid_s]).status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status();
+    }
 }
 
 async fn check_server_status(server_url: &str) -> Result<()> {
@@ -345,9 +546,14 @@ pub fn run_doctor(path_opts: &ResolvePathOptions, db_uri: Option<&str>) -> Resul
     }))
 }
 
-fn handle_host(action: HostAction, path_opts: &ResolvePathOptions) -> Result<()> {
+async fn handle_host(
+    action: HostAction,
+    path_opts: &ResolvePathOptions,
+    server_url: &str,
+) -> Result<()> {
     let paths = resolve_paths(path_opts)?;
     let ident_path = paths.data_dir.join("host_identity.json");
+    let base = server_url.trim_end_matches('/');
     match action {
         HostAction::ResetId => {
             let fresh = HostIdentity::generate("local");
@@ -357,13 +563,50 @@ fn handle_host(action: HostAction, path_opts: &ResolvePathOptions) -> Result<()>
             std::fs::write(&ident_path, serde_json::to_string_pretty(&fresh)? + "\n")?;
             println!("{}", serde_json::to_string_pretty(&fresh)?);
         }
-        HostAction::Status | HostAction::Enable | HostAction::Disable | HostAction::Stop => {
+        HostAction::Status { sessions } => {
+            let ident = HostDaemon::load_or_create_identity(&ident_path, Some("local"))?;
+            let daemon = HostDaemon::new(ident, &paths.data_dir, Some(server_url.to_string()))?;
+            let mut out = json!({
+                "local_host": daemon.status(None),
+            });
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()?;
+            if let Ok(r) = client.get(format!("{base}/v1/hosts")).send().await
+                && r.status().is_success()
+                && let Ok(val) = r.json::<JsonValue>().await
+            {
+                out["hosts"] = val;
+            }
+            if sessions
+                && let Ok(r) = client
+                    .get(format!("{base}/v1/sessions?limit=50"))
+                    .send()
+                    .await
+                && r.status().is_success()
+                && let Ok(val) = r.json::<JsonValue>().await
+            {
+                out["sessions"] = val;
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        HostAction::Enable | HostAction::Disable | HostAction::Stop => {
             let ident = HostDaemon::load_or_create_identity(&ident_path, Some("local"))?;
             let daemon = HostDaemon::new(ident, &paths.data_dir, None)?;
             println!("{}", serde_json::to_string_pretty(&daemon.status(None))?);
         }
         HostAction::StopSession { session_id } => {
-            println!("Stop requested for session {session_id}");
+            let client = reqwest::Client::new();
+            let resp = client
+                .post(format!("{base}/v1/sessions/{session_id}/events"))
+                .json(&json!({ "type": "stop_session", "data": {} }))
+                .send()
+                .await?;
+            let body: JsonValue = resp
+                .json()
+                .await
+                .unwrap_or_else(|_| json!({ "stopped": true }));
+            println!("{}", serde_json::to_string_pretty(&body)?);
         }
     }
     Ok(())
@@ -590,14 +833,108 @@ fn handle_native_launch(harness_id: &str, args: &NativeLaunchArgs, brand: CliBra
             "executable {binary:?} for harness {canonical} not found on PATH (no silent fallback per ADR-005)"
         );
     };
+    if std::env::var("RH_DRY_RUN").ok().as_deref() == Some("1") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "harness": canonical,
+                "binary": bin_path,
+                "model": args.model,
+                "resume": args.resume,
+                "extra_args": args.extra,
+            }))?
+        );
+        return Ok(());
+    }
+
+    let mut cmd = Command::new(&bin_path);
+    if let Some(ref model) = args.model {
+        cmd.args(["--model", model]);
+    }
+    if let Some(ref res) = args.resume {
+        if canonical == "antigravity-native" {
+            cmd.args(["--conversation", res]);
+        } else {
+            cmd.args(["--resume", res]);
+        }
+    }
+    cmd.args(&args.extra)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to launch {}", bin_path.display()))?;
+    if !status.success() {
+        bail!("{canonical} exited with status {status}");
+    }
+    Ok(())
+}
+
+fn handle_setup(path_opts: &ResolvePathOptions, db_uri: Option<&str>) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    std::fs::create_dir_all(&paths.config_home)?;
+    std::fs::create_dir_all(&paths.data_dir)?;
+    let db_path = db_uri
+        .and_then(|u| u.strip_prefix("sqlite:///"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.data_dir.join("chat.db"));
+    let _ = Db::open(&db_path)?;
+    let doctor = run_doctor(path_opts, db_uri)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "harness": canonical,
-            "binary": bin_path,
-            "model": args.model,
-            "resume": args.resume,
-            "extra_args": args.extra,
+            "setup": "initialized",
+            "database_path": db_path,
+            "doctor": doctor,
+        }))?
+    );
+    Ok(())
+}
+
+async fn handle_login(path_opts: &ResolvePathOptions, server_url: &str) -> Result<()> {
+    let doctor = run_doctor(path_opts, None)?;
+    let base = server_url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let server_info = match client.get(format!("{base}/v1/info")).send().await {
+        Ok(r) if r.status().is_success() => r.json::<JsonValue>().await.ok(),
+        _ => None,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "server_url": server_url,
+            "server_info": server_info,
+            "local_auth_readiness": doctor.get("harnesses").cloned().unwrap_or_else(|| json!([])),
+        }))?
+    );
+    Ok(())
+}
+
+fn handle_extensions(action: ExtensionsAction, path_opts: &ResolvePathOptions) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    let cfg = load_global_config(Some(&paths.global_config_file))?;
+    let acp_agents = cfg
+        .raw
+        .get("acp_agents")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let ident_path = paths.data_dir.join("host_identity.json");
+    let ident = HostDaemon::load_or_create_identity(&ident_path, Some("local"))?;
+    let daemon = HostDaemon::new(ident, &paths.data_dir, None)?;
+    let skills = daemon.discover_skills(&paths.config_home, &[]);
+    let doctor = match action {
+        ExtensionsAction::Doctor => Some(run_doctor(path_opts, None)?),
+        ExtensionsAction::List => None,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "acp_agents": acp_agents,
+            "skills": skills,
+            "doctor": doctor,
         }))?
     );
     Ok(())
@@ -635,6 +972,55 @@ mod tests {
         ))
         .unwrap();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_mcp_serve_daemon_and_host_session_flags() {
+        use clap::Parser;
+        let m = Cli::try_parse_from([
+            "omni",
+            "mcp-serve",
+            "--server",
+            "http://127.0.0.1:6767",
+            "--session-id",
+            "abc123",
+        ])
+        .unwrap();
+        assert!(matches!(
+            m.command,
+            Some(Commands::McpServe {
+                server,
+                session_id
+            }) if server == "http://127.0.0.1:6767" && session_id == "abc123"
+        ));
+
+        let s = Cli::try_parse_from(["omni", "start", "--no-open", "--non-interactive"]).unwrap();
+        assert!(matches!(
+            s.command,
+            Some(Commands::Start(args)) if args.port == 6767 && !args.foreground
+        ));
+
+        let h = Cli::try_parse_from(["omni", "host", "status", "--sessions"]).unwrap();
+        assert!(matches!(
+            h.command,
+            Some(Commands::Host {
+                action: HostAction::Status { sessions: true }
+            })
+        ));
+    }
+
+    #[test]
+    fn setup_and_extensions_work_in_isolated_dirs() {
+        let dir = std::env::temp_dir().join(format!("rh-cli-setup-{}", rh_db::generate_uuid_hex()));
+        let opts = ResolvePathOptions {
+            config_home_override: Some(dir.join("cfg")),
+            data_dir_override: Some(dir.join("data")),
+            ..Default::default()
+        };
+        handle_setup(&opts, None).unwrap();
+        assert!(dir.join("data/chat.db").is_file());
+        handle_extensions(ExtensionsAction::Doctor, &opts).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

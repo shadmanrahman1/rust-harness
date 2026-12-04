@@ -156,6 +156,8 @@ pub struct AppState {
     pub session_sharing: RwLock<HashMap<String, Vec<JsonValue>>>,
     pub cached_harnesses: RwLock<Option<JsonValue>>,
     pub harnesses_warming: AtomicBool,
+    pub live_runner: Arc<crate::live_runner::LiveRunnerManager>,
+    pub bound_addr: RwLock<Option<String>>,
 }
 
 impl AppState {
@@ -225,9 +227,12 @@ impl AppState {
             session_sharing: RwLock::new(HashMap::new()),
             cached_harnesses: RwLock::new(None),
             harnesses_warming: AtomicBool::new(false),
+            live_runner: Arc::new(crate::live_runner::LiveRunnerManager::new()),
+            bound_addr: RwLock::new(None),
         };
 
         state.seed_local_host_row();
+        let _ = state.metadata().reconcile_interrupted_live_sessions();
         Ok(state)
     }
 

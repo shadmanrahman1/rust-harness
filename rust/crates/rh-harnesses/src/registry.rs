@@ -108,6 +108,18 @@ impl DefaultAuthCheckHook {
         }
         env::var(key).map(|v| !v.trim().is_empty()).unwrap_or(false)
     }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        if let Some(h) = self.env_overrides.get("HOME")
+            && !h.trim().is_empty()
+        {
+            return Some(PathBuf::from(h));
+        }
+        env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
 }
 
 impl AuthCheckHook for DefaultAuthCheckHook {
@@ -116,11 +128,18 @@ impl AuthCheckHook for DefaultAuthCheckHook {
             return AuthCheckStatus::Unsupported;
         };
         let canonical = entry.id.as_str();
+        let home = self.home_dir();
         if canonical == "copilot" || canonical == "acp:github-copilot-cli" {
             for key in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
                 if self.has_nonempty_env(key) {
                     return AuthCheckStatus::Authenticated;
                 }
+            }
+            if let Some(ref h) = home
+                && (h.join(".local/lib/omnigent/copilot-cli/launch").is_file()
+                    || h.join(".config/gh/hosts.yml").is_file())
+            {
+                return AuthCheckStatus::Authenticated;
             }
             return AuthCheckStatus::NeedsAuth {
                 reason: "set COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN".to_string(),
@@ -128,6 +147,12 @@ impl AuthCheckHook for DefaultAuthCheckHook {
         }
         if matches!(canonical, "antigravity" | "antigravity-native") {
             if self.has_nonempty_env("GEMINI_API_KEY") || self.has_nonempty_env("GOOGLE_API_KEY") {
+                return AuthCheckStatus::Authenticated;
+            }
+            if let Some(ref h) = home
+                && (h.join(".gemini/antigravity-cli").exists()
+                    || h.join(".gemini/oauth_creds.json").is_file())
+            {
                 return AuthCheckStatus::Authenticated;
             }
             return AuthCheckStatus::NeedsAuth {
@@ -150,6 +175,12 @@ impl AuthCheckHook for DefaultAuthCheckHook {
             "codex" | "codex-native" | "openai-agents" | "open-responses"
         ) {
             if self.has_nonempty_env("OPENAI_API_KEY") {
+                return AuthCheckStatus::Authenticated;
+            }
+            if matches!(canonical, "codex" | "codex-native")
+                && let Some(ref h) = home
+                && h.join(".codex/auth.json").is_file()
+            {
                 return AuthCheckStatus::Authenticated;
             }
             return AuthCheckStatus::NeedsAuth {

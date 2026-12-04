@@ -395,6 +395,8 @@ pub struct HarnessTurnReceipt {
     pub canonical_harness: String,
     pub response_text: String,
     pub events: Vec<HarnessEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
     pub model_pin: Option<ModelPin>,
     pub effort_pin: Option<EffortPin>,
     pub reported_model: Option<String>,
@@ -416,6 +418,7 @@ impl HarnessTurnReceipt {
             canonical_harness: req.canonical_harness(),
             response_text: String::new(),
             events: Vec::new(),
+            external_session_id: None,
             model_pin: req.model_pin.clone(),
             effort_pin: req.effort_pin.clone(),
             reported_model: None,

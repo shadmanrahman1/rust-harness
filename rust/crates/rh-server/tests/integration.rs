@@ -716,3 +716,342 @@ async fn base_path_and_static_web_ui_serving() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn live_runner_restart_recovery_and_bundle_agent_endpoint() {
+    let (cfg, dir) = temp_config("recovery");
+
+    // Prepare a debby-style agent bundle directory without spec_version in root config
+    let bundle_dir = dir.join("debby-bundle");
+    std::fs::create_dir_all(bundle_dir.join("agents/gemini")).unwrap();
+    std::fs::write(
+        bundle_dir.join("config.yaml"),
+        "name: debby-test\nprompt: Moderate cleanly.\nspawn: true\nexecutor:\n  type: omnigent\n  config:\n    harness: codex-native\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.join("agents/gemini/config.yaml"),
+        "spec_version: 1\nname: gemini\nexecutor:\n  type: omnigent\n  config:\n    harness: antigravity-native\n  model: Gemini 4 Hydrogen (Low)\n",
+    )
+    .unwrap();
+
+    let state = Arc::new(AppState::from_config(cfg.clone()).unwrap());
+    let app = build_router(state.clone());
+
+    let (st, agent_json) = json_req(
+        &app,
+        "POST",
+        "/v1/agents",
+        Some(json!({
+            "name": "debby-test",
+            "kind": "user",
+            "bundle_location": bundle_dir.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let aid = agent_json["id"].as_str().unwrap().to_string();
+
+    let (st, sess) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({ "agent_id": aid, "title": "Recovery check" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = sess["id"].as_str().unwrap().to_string();
+
+    // Verify /v1/sessions/{id}/agent returns loaded bundle & subagents
+    let (st, sess_agent) = json_req(&app, "GET", &format!("/v1/sessions/{sid}/agent"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sess_agent["config"]["executor"]["config"]["harness"],
+        "codex-native"
+    );
+    assert_eq!(
+        sess_agent["config"]["sub_agents"]["gemini"]["model"],
+        "Gemini 4 Hydrogen (Low)"
+    );
+
+    // Also verify `<name>.yaml` tarball with `executor: { harness: ... }` (historical DB style)
+    let legacy_src = dir.join("legacy-src");
+    std::fs::create_dir_all(&legacy_src).unwrap();
+    std::fs::write(
+        legacy_src.join("antigravity-native-ui.yaml"),
+        "name: antigravity-native-ui\nexecutor:\n  harness: antigravity-native\nspawn: true\n",
+    )
+    .unwrap();
+    let archive_dest = dir.join("artifacts/legacy-agy/abc123sha");
+    std::fs::create_dir_all(archive_dest.parent().unwrap()).unwrap();
+    let tar_status = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive_dest)
+        .args(["-C"])
+        .arg(&legacy_src)
+        .arg("./antigravity-native-ui.yaml")
+        .status()
+        .unwrap();
+    assert!(tar_status.success());
+
+    let (st, leg_agent) = json_req(
+        &app,
+        "POST",
+        "/v1/agents",
+        Some(json!({
+            "name": "antigravity-native-ui",
+            "kind": "server",
+            "bundle_location": "legacy-agy/abc123sha",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let leg_id = leg_agent["id"].as_str().unwrap();
+    let (st, leg_cfg) = json_req(&app, "GET", &format!("/v1/agents/{leg_id}/config"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        leg_cfg["config"]["executor"]["config"]["harness"],
+        "antigravity-native"
+    );
+
+    // Simulate interrupted turn left in `running` state before restart
+    assert!(state.metadata().set_live_status(&sid, "running").unwrap());
+    drop(app);
+    drop(state);
+
+    let state2 = Arc::new(AppState::from_config(cfg).unwrap());
+    let meta_after = state2.metadata().get(&sid).unwrap().unwrap();
+    assert_eq!(meta_after.live_status.as_deref(), Some("idle"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_runner_streams_ndjson_resumes_queues_and_cancels_process_tree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (cfg, dir) = temp_config("live");
+    let script_path = dir.join("mock-codex.sh");
+    let args_log = dir.join("args.log");
+    let child_pid_file = dir.join("grandchild.pid");
+
+    let script = format!(
+        r#"#!/bin/sh
+echo "ARGV: $*" >> "{args_log}"
+if printf '%s' "$*" | grep -q "HANG_NOW"; then
+  sleep 60 &
+  echo $! > "{child_pid_file}"
+  echo '{{"type":"thread.started","thread_id":"019d7001-0000-7000-8000-000000000002"}}'
+  wait
+  exit 0
+fi
+if printf '%s' "$*" | grep -q "SLOW_ONE"; then
+  sleep 0.5
+fi
+if printf '%s' "$*" | grep -q "exec resume"; then
+  echo '{{"type":"item.completed","item":{{"id":"msg_r","type":"agent_message","text":"resumed reply"}}}}'
+  echo '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_tokens":2}}}}'
+  exit 0
+fi
+echo '{{"type":"thread.started","thread_id":"019d7001-0000-7000-8000-000000000001"}}'
+echo '{{"type":"item.started","item":{{"id":"cmd_1","type":"command_execution","command":"echo hi"}}}}'
+echo '{{"type":"item.completed","item":{{"id":"cmd_1","type":"command_execution","command":"echo hi","exit_code":0,"aggregated_output":"hi"}}}}'
+echo '{{"type":"item.completed","item":{{"id":"msg_1","type":"agent_message","text":"first reply"}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens":4,"output_tokens":3}}}}'
+"#,
+        args_log = args_log.display(),
+        child_pid_file = child_pid_file.display(),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    state
+        .live_runner
+        .set_executable_override("codex-native", script_path.to_string_lossy().into_owned());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server_state = state.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = serve_on_listener(listener, server_state).await;
+    });
+
+    let client = reqwest::Client::new();
+    let sess: JsonValue = client
+        .post(format!("{base}/v1/sessions"))
+        .json(&json!({
+            "title": "Live Runner E2E",
+            "harness_override": "codex-native",
+            "model_override": "gpt-5.4",
+            "workspace": dir.to_string_lossy(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["id"].as_str().unwrap().to_string();
+
+    // 1. Stream SSE and send turn 1 ("SLOW_ONE") + overlapping turn 2
+    let mut sse_resp = client
+        .get(format!("{base}/v1/sessions/{sid}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+    let r1: JsonValue = client
+        .post(format!("{base}/v1/sessions/{sid}/events"))
+        .json(&json!({"type": "message", "data": {"role": "user", "text": "SLOW_ONE"}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["queued"], true);
+    assert!(r1["item_id"].is_string());
+
+    // Wait briefly so runner is confirmed active, then enqueue overlapping message 2
+    timeout(Duration::from_secs(2), async {
+        while !state.live_runner.is_running(&sid).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let r2: JsonValue = client
+        .post(format!("{base}/v1/sessions/{sid}/events"))
+        .json(&json!({"type": "message", "data": {"role": "user", "text": "SECOND_MSG"}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["queued"], true);
+    assert!(
+        r2["pending_id"].is_string(),
+        "expected pending_id while running: {r2}"
+    );
+
+    // Collect SSE until first turn finishes
+    let mut sse_buf = String::new();
+    timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = sse_resp.chunk().await.unwrap() {
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+            if sse_buf.contains("[DONE]") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        sse_buf.contains("response.output_text.delta"),
+        "missing text delta in SSE: {sse_buf}"
+    );
+    assert!(sse_buf.contains("first reply"));
+
+    // Wait until queued turn 2 finishes too and runner becomes idle
+    timeout(Duration::from_secs(5), async {
+        while state.live_runner.is_running(&sid).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let after: JsonValue = client
+        .get(format!("{base}/v1/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after["external_session_id"],
+        "019d7001-0000-7000-8000-000000000001"
+    );
+    let items = after["items"].as_array().unwrap();
+    let assistant_texts: Vec<&str> = items
+        .iter()
+        .filter(|i| i["type"] == "message" && i["role"] == "assistant")
+        .filter_map(|i| i["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(assistant_texts, vec!["first reply", "resumed reply"]);
+
+    let args_contents = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        args_contents.contains("exec resume --json --skip-git-repo-check")
+            && args_contents.contains("019d7001-0000-7000-8000-000000000001"),
+        "expected resume args on turn 2: {args_contents}"
+    );
+
+    // 2. Cancellation & grandchild process-tree kill
+    let _ = client
+        .post(format!("{base}/v1/sessions/{sid}/events"))
+        .json(&json!({"type": "message", "data": {"role": "user", "text": "HANG_NOW"}}))
+        .send()
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(3), async {
+        while !child_pid_file.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let grandchild_pid: i32 = std::fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let cancel_resp = client
+        .post(format!("{base}/v1/sessions/{sid}/events"))
+        .json(&json!({"type": "interrupt", "data": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Verify grandchild PID is killed within 3s
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let dead = std::process::Command::new("kill")
+                .args(["-0", &grandchild_pid.to_string()])
+                .output()
+                .map(|o| !o.status.success())
+                .unwrap_or(true);
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let after_cancel: JsonValue = client
+        .get(format!("{base}/v1/sessions/{sid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_cancel["status"], "idle");
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

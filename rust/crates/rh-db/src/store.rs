@@ -3186,6 +3186,48 @@ impl MetadataStore {
             Ok(updated > 0)
         })
     }
+
+    /// Persist external vendor thread/session ID (e.g. Codex thread ID or Agy conversation ID)
+    /// without bumping `conversations.updated_at`.
+    pub fn set_external_session_id(
+        &self,
+        conversation_id: &str,
+        external_session_id: &str,
+    ) -> Result<bool> {
+        let Ok(id_bytes) = uuid_to_bytes(conversation_id) else {
+            return Ok(false);
+        };
+        let trimmed = external_session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let ws = self.workspace_id;
+        self.db.with_immediate_tx("set_external_session_id", |tx| {
+            let updated = tx.execute(
+                "UPDATE omnigent_conversation_metadata SET external_session_id = ?1
+                     WHERE workspace_id = ?2 AND id = ?3",
+                params![trimmed, ws, id_bytes.as_slice()],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+
+    /// Reset any session left in `live_status = "running"` back to `"idle"` during startup
+    /// restart recovery, returning the number of reconciled sessions.
+    pub fn reconcile_interrupted_live_sessions(&self) -> Result<usize> {
+        let running_code = encode_session_live_status("running")?;
+        let idle_code = encode_session_live_status("idle")?;
+        let ws = self.workspace_id;
+        self.db
+            .with_immediate_tx("reconcile_interrupted_live_sessions", |tx| {
+                let updated = tx.execute(
+                    "UPDATE omnigent_conversation_metadata SET live_status = ?1
+                     WHERE workspace_id = ?2 AND live_status = ?3",
+                    params![idle_code, ws, running_code],
+                )?;
+                Ok(updated)
+            })
+    }
 }
 
 // ── PolicyStore ────────────────────────────────────────────────────────────────
@@ -3776,4 +3818,51 @@ fn load_scheduled_task_run_in_conn(
     )
     .optional()
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_persists_external_session_id_and_reconciles_running_on_restart() {
+        let db = Db::open_in_memory().unwrap();
+        let convs = ConversationStore::new(db.clone());
+        let meta = MetadataStore::new(db);
+
+        let c1 = convs
+            .create_conversation(CreateConversationParams {
+                title: Some("Crash recovery test".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let c2 = convs
+            .create_conversation(CreateConversationParams {
+                title: Some("Idle control".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(
+            meta.set_external_session_id(&c1.id, "019d-ext-thread-1")
+                .unwrap()
+        );
+        assert!(meta.set_live_status(&c1.id, "running").unwrap());
+        assert!(meta.set_live_status(&c2.id, "idle").unwrap());
+
+        let loaded = meta.get(&c1.id).unwrap().unwrap();
+        assert_eq!(
+            loaded.external_session_id.as_deref(),
+            Some("019d-ext-thread-1")
+        );
+        assert_eq!(loaded.live_status.as_deref(), Some("running"));
+
+        let reconciled = meta.reconcile_interrupted_live_sessions().unwrap();
+        assert_eq!(reconciled, 1);
+
+        let after_c1 = meta.get(&c1.id).unwrap().unwrap();
+        let after_c2 = meta.get(&c2.id).unwrap().unwrap();
+        assert_eq!(after_c1.live_status.as_deref(), Some("idle"));
+        assert_eq!(after_c2.live_status.as_deref(), Some("idle"));
+    }
 }

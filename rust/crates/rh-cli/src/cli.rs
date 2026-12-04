@@ -199,6 +199,17 @@ pub enum Commands {
     #[command(name = "host-service-entry", hide = true)]
     HostServiceEntry,
 
+    /// Internal Omnigent-compatible MCP stdio server for parent/child delegation.
+    #[command(name = "mcp-serve", hide = true)]
+    McpServe {
+        /// Server base URL.
+        #[arg(long = "server", default_value = "http://127.0.0.1:6767")]
+        server: String,
+        /// Parent session identifier.
+        #[arg(long = "session-id")]
+        session_id: String,
+    },
+
     /// Manage reusable agent bundles.
     Agent {
         #[command(subcommand)]
@@ -330,7 +341,7 @@ pub enum Commands {
 pub struct ServerStartArgs {
     #[arg(long = "host", default_value = "127.0.0.1")]
     pub host: String,
-    #[arg(long = "port", default_value_t = 6768, env = "PORT")]
+    #[arg(long = "port", default_value_t = 6767, env = "PORT")]
     pub port: u16,
     #[arg(long = "no-open")]
     pub no_open: bool,
@@ -342,6 +353,8 @@ pub struct ServerStartArgs {
     pub base_path: String,
     #[arg(long = "background")]
     pub background: bool,
+    #[arg(long = "foreground")]
+    pub foreground: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -383,7 +396,10 @@ pub enum CloudAction {
 pub enum HostAction {
     Enable,
     Disable,
-    Status,
+    Status {
+        #[arg(long = "sessions")]
+        sessions: bool,
+    },
     Stop,
     #[command(name = "stop-session")]
     StopSession {
