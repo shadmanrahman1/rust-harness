@@ -1,0 +1,30 @@
+[package]
+name = "rh-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+rh-core = { path = "../rh-core" }
+rh-db = { path = "../rh-db" }
+rh-harnesses = { path = "../rh-harnesses" }
+rh-policy = { path = "../rh-policy" }
+rh-pty = { path = "../rh-pty" }
+rh-runner = { path = "../rh-runner" }
+rh-wire = { path = "../rh-wire" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

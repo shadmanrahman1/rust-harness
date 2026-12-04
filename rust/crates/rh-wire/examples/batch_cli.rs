@@ -1,0 +1,10 @@
+use std::io::{self, Read, Write};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input)?;
+    let value: serde_json::Value = serde_json::from_str(&input)?;
+    let encoded = rh_wire::encode_session_event_batch_from_json(&value)?;
+    io::stdout().write_all(&encoded)?;
+    Ok(())
+}
