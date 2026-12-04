@@ -2,6 +2,9 @@ Copyright (2026) Databricks, Inc.
 
 This Software includes software developed at Databricks (https://www.databricks.com/) and its use is subject to the included LICENSE file.
 
+Rust Harness Addendum:
+This repository is an independent Rust-native port and derivative work based on Omnigent (v0.24.0, commit 0814a5599d516862ab6e1bfd5e5c09a31f76c559) under the Apache License, Version 2.0. Upstream copyright and attribution notices are preserved below; Rust Harness modifications and Rust workspace components are added under the same Apache-2.0 license unless otherwise noted in crate manifests.
+
 ________________
 
 This Software contains code from the following open source projects, licensed under the Apache 2.0 license (https://www.apache.org/licenses/LICENSE-2.0):
