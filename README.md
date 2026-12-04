@@ -1,16 +1,37 @@
-# Rust Harness
+<p align="center">
+  <img src="docs/images/rust-harness-hero.jpg" alt="Copper routing hub connected to three worker terminals" width="840">
+</p>
 
-Rust Harness is an independent Rust implementation of the [Omnigent](https://github.com/omnigent-ai/omnigent) agent orchestration backend. It runs local coding agents behind a shared web interface for chat history, workspaces, and parent–child delegation.
+<h1 align="center">Rust Harness</h1>
 
-**Preview.** The single-user workflow has been exercised on Windows through WSL2, and the Rust workspace has also been built and tested on native Windows. Full compatibility with the Omnigent v0.24.0 baseline is still in progress. See the [preview release](https://github.com/shadmanrahman1/rust-harness/releases/tag/v0.24.0-preview.1), [verification report](rust/V1_REPORT.md), and [compatibility matrix](rust/MAP.md).
+<p align="center"><strong>A local command center for coding agents, built in Rust.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/shadmanrahman1/rust-harness/releases/tag/v0.24.0-preview.1"><img src="https://img.shields.io/badge/release-v0.24.0--preview.1-C76B32" alt="Release v0.24.0-preview.1"></a>
+  <img src="https://img.shields.io/badge/build-from%20source-38404A" alt="Build from source">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-38404A" alt="Apache 2.0 license"></a>
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="rust/MAP.md">Compatibility</a> ·
+  <a href="rust/V1_REPORT.md">Benchmarks</a> ·
+  <a href="MIGRATION.md">Migration</a>
+</p>
+
+Rust Harness is an independent Rust implementation of the [Omnigent](https://github.com/omnigent-ai/omnigent) orchestration backend. Use one web interface to run coding agents, organize workspaces, and keep session history.
 
 ## What you can try
 
-- Run a local Rust server with the inherited web UI, SQLite session storage, and streamed agent responses.
-- Use your existing vendor CLI sign-ins. Codex delegated work to Antigravity and OpenCode in an isolated verification run. Each integration uses the account and model available through its own CLI.
-- Open existing sessions on an isolated copy before migrating. The [migration guide](MIGRATION.md) describes backup, rehearsal, cutover, and rollback.
+| Workflow | What Rust Harness does |
+| --- | --- |
+| **Run agents locally** | Serves the web UI, streams agent responses, and stores sessions in SQLite. Vendor CLIs keep their existing sign-ins. |
+| **Delegate work** | A Codex supervisor delegated real changes to Antigravity and OpenCode in an isolated verification run. |
+| **Resume existing work** | Open and continue sessions on an isolated copy before switching an installation. See the [migration guide](MIGRATION.md). |
 
-## Build and run from source
+**Preview scope.** The single-user workflow has been exercised on Windows through WSL2. The Rust workspace also builds and has been tested on native Windows. The [compatibility matrix](rust/MAP.md) tracks the remaining upstream feature gaps.
+
+## Quickstart
 
 The preview is distributed as source. Use Linux or WSL2 with a current stable Rust toolchain, C build tools, Node.js, and the pnpm version pinned in [`package.json`](package.json). Install and sign in to the vendor CLIs you intend to use.
 
