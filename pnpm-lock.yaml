@@ -356,8 +356,8 @@ importers:
         specifier: ^2.3.6
         version: 2.3.6(supports-color@10.2.2)
       hyparquet:
-        specifier: ^1.32.0
-        version: 1.32.0
+        specifier: ^1.33.2
+        version: 1.33.2
       katex:
         specifier: 0.18.10
         version: 0.18.10
@@ -6643,8 +6643,8 @@ packages:
     resolution: {integrity: sha512-eKCa6bwnJhvxj14kZk5NCPc6Hb6BdsU9DZcOnmQKSnO1VKrfV0zCvtttPZUsBvjmNDn8rpcJfpwSYnHBjc95MQ==}
     engines: {node: '>=18.18.0'}
 
-  hyparquet@1.32.0:
-    resolution: {integrity: sha512-SpkvdfgQjcdCJA+MTzo0WSreLLy/aLRYs3xetk1SsuFvq8vF+J/97OaRnZhf+p5Nx3J27i9FhSC0bJ5eQZG/7Q==}
+  hyparquet@1.33.2:
+    resolution: {integrity: sha512-ShBSTCzDKG+ruyf2LpZ8DkNjYSmMA/VoBiFBQKi3lpQbste0NFGQfrAobgtnqLA+k+WU9dnXYM0wtIxmuid5Cg==}
 
   iconv-lite@0.6.3:
     resolution: {integrity: sha512-4fCk79wshMdzMp2rH06qWrJE4iolqLhCUH+OiuIgU++RB0+94NlDL81atO7GX55uUKueo0txHNtvEyI6D7WdMw==}
@@ -16761,7 +16761,7 @@ snapshots:
 
   human-signals@8.0.1: {}
 
-  hyparquet@1.32.0: {}
+  hyparquet@1.33.2: {}
 
   iconv-lite@0.6.3:
     dependencies:
