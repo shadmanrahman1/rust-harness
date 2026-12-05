@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c1018">
+  <meta name="description" content="Explore matched WSL2 benchmarks for the Rust Harness and Python Omnigent backends.">
+  <title>Rust Harness · Performance Explorer</title>
+  <link rel="stylesheet" href="explorer.css">
+  <script defer src="explorer.js"></script>
+</head>
+<body>
+  <header class="site-header frame">
+    <a class="wordmark" href="./"><span aria-hidden="true">R</span> Rust Harness</a>
+    <nav aria-label="Project">
+      <a href="#benchmark">Benchmark</a>
+      <a href="https://github.com/shadmanrahman1/rust-harness#quickstart">Quickstart</a>
+      <a href="https://github.com/shadmanrahman1/rust-harness">GitHub ↗</a>
+    </nav>
+  </header>
+  <main class="frame">
+    <section class="hero">
+      <div>
+        <h1>Coding agents in one local workspace.</h1>
+        <p>Rust Harness runs the Omnigent web UI on a Rust backend. Delegate to vendor CLIs, follow their results, and keep your session history locally.</p>
+        <a class="primary" href="#benchmark">Explore the performance data <span aria-hidden="true">↓</span></a>
+      </div>
+      <a class="preview" href="workspace.png" aria-label="Open the Rust Harness workspace screenshot">
+        <img src="workspace.png" alt="Rust Harness showing its session sidebar and Antigravity task composer" width="1672" height="941">
+      </a>
+    </section>
+
+    <section id="benchmark" class="benchmark" aria-labelledby="benchmark-title">
+      <div class="bench-intro">
+        <div>
+          <h2 id="benchmark-title">Backend performance</h2>
+          <p>Switch platforms or select a metric to see the underlying measurements.</p>
+        </div>
+        <div class="segments" role="group" aria-label="Benchmark platform" hidden id="platforms">
+          <button type="button" aria-pressed="true" data-platform="wsl">WSL2 comparison</button>
+          <button type="button" aria-pressed="false" data-platform="windows">Native Windows</button>
+        </div>
+      </div>
+      <div id="metrics" class="metric-grid" aria-label="Select a metric" hidden></div>
+      <section id="chart" class="chart" aria-live="polite" aria-atomic="true" hidden></section>
+      <details class="method">
+        <summary>Benchmark setup and raw measurements</summary>
+        <p>Both WSL2 arms used the same x86-64 host, a seeded SQLite database, and five loopback endpoints. Each of three interleaved runs used 15 warm-up and 100 timed requests. The native Windows baseline uses a separate five-run workload. Measurements cover local startup, process memory, and HTTP handling.</p>
+        <a href="https://github.com/shadmanrahman1/rust-harness/blob/main/docs/rust-harness/MEASUREMENTS.md">View values, samples, and build provenance ↗</a>
+      </details>
+      <noscript><p>See the <a href="https://github.com/shadmanrahman1/rust-harness/blob/main/docs/rust-harness/MEASUREMENTS.md">complete benchmark tables</a> for both platforms.</p></noscript>
+    </section>
+  </main>
+  <footer class="frame">
+    <span>Independent port of <a href="https://github.com/omnigent-ai/omnigent">Omnigent</a></span>
+    <a href="https://github.com/shadmanrahman1/rust-harness/blob/main/LICENSE">Apache 2.0</a>
+  </footer>
+</body>
+</html>
