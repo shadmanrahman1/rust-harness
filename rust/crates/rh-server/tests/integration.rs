@@ -442,6 +442,77 @@ async fn retry_session_resumes_existing_native_parent_and_child_terminals() {
 }
 
 #[tokio::test]
+async fn host_filesystem_paginates_picker_paths_and_reports_missing_directories() {
+    let (cfg, dir) = temp_config("host-filesystem-picker");
+    let app = build_router(Arc::new(AppState::from_config(cfg).unwrap()));
+    let (_, hosts) = json_req(&app, "GET", "/v1/hosts", None).await;
+    let host_id = hosts["hosts"][0]["host_id"].as_str().unwrap();
+    let base = format!("/v1/hosts/{host_id}/filesystem");
+
+    let (status, home) = json_req(&app, "GET", &format!("{base}?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(home["object"], "list");
+    assert!(home["data"].is_array());
+
+    let workspace = dir.join("workspace with spaces");
+    std::fs::create_dir_all(workspace.join("alpha")).unwrap();
+    std::fs::write(workspace.join("beta.txt"), "evidence").unwrap();
+    let mut url = reqwest::Url::parse(&format!("http://localhost{base}/")).unwrap();
+    {
+        let directory = workspace.to_string_lossy().replace('\\', "/");
+        let mut segments = url.path_segments_mut().unwrap();
+        segments.pop_if_empty();
+        segments.extend(directory.trim_start_matches('/').split('/'));
+    }
+    let (status, first) = json_req(&app, "GET", &format!("{}?limit=1", url.path()), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["data"].as_array().unwrap().len(), 1);
+    assert_eq!(first["data"][0]["name"], "alpha");
+    assert_eq!(first["data"][0]["type"], "directory");
+    assert_eq!(
+        std::path::Path::new(first["data"][0]["path"].as_str().unwrap()),
+        workspace.join("alpha"),
+    );
+    assert_eq!(first["has_more"], true);
+
+    url.query_pairs_mut()
+        .append_pair("limit", "1")
+        .append_pair("after", first["data"][0]["path"].as_str().unwrap());
+    let next_route = format!("{}?{}", url.path(), url.query().unwrap());
+    let (status, next) = json_req(&app, "GET", &next_route, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(next["data"][0]["name"], "beta.txt");
+    assert_eq!(next["data"][0]["type"], "file");
+    assert_eq!(next["data"][0]["bytes"], 8);
+    assert_eq!(next["has_more"], false);
+
+    url.query_pairs_mut()
+        .clear()
+        .append_pair("limit", "1")
+        .append_pair("before", next["data"][0]["path"].as_str().unwrap());
+    let prev_route = format!("{}?{}", url.path(), url.query().unwrap());
+    let (_, previous) = json_req(&app, "GET", &prev_route, None).await;
+    assert_eq!(previous["data"][0]["name"], "alpha");
+    assert_eq!(previous["has_more"], false);
+
+    let (status, empty) = json_req(&app, "GET", &format!("{}/alpha", url.path()), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["data"], json!([]));
+    for invalid in ["beta.txt", "missing"] {
+        let (status, _) = json_req(&app, "GET", &format!("{}/{invalid}", url.path()), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, _) = json_req(
+        &app,
+        "GET",
+        "/v1/hosts/00000000000000000000000000000000/filesystem",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn host_worktrees_matches_chat_contract_and_reports_non_repositories() {
     let (cfg, dir) = temp_config("worktree-list");
     let app = build_router(Arc::new(AppState::from_config(cfg).unwrap()));
@@ -1822,7 +1893,7 @@ async fn live_runner_handles_lingering_fd_partial_error_tool_steps_and_pwd() {
     let agy_ok_script = write_script(
         "mock_agy_lingering.sh",
         &format!(
-            "#!/bin/sh\nprintf '%s' \"$PWD\" > '{}'\n(sleep 30) &\necho '{{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{{\"model\":\"test-model\"}}}}'\necho '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c1\",\"step_type\":\"agent_response\",\"text_delta\":\"Finished \"}}}}'\necho '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"Finished cleanly\"}}}}'\nsleep 30\n",
+            "#!/bin/sh\nprintf '%s' \"$PWD\" > '{}'\n(sleep 30) &\necho '{{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{{\"model\":\"test-model\"}}}}'\nsleep 0.5\necho '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c1\",\"step_type\":\"agent_response\",\"text_delta\":\"Finished \"}}}}'\necho '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"Finished cleanly\"}}}}'\nsleep 30\n",
             pwd_record.display()
         ),
     );
@@ -1848,6 +1919,8 @@ async fn live_runner_handles_lingering_fd_partial_error_tool_steps_and_pwd() {
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
+    let (_, health) = json_req(&app, "GET", &format!("/health?session_id={sid1}"), None).await;
+    assert_eq!(health["session"]["runner_online"], true);
     let mut got_ok = false;
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2206,6 +2279,514 @@ async fn environment_changes_github_info_sharing_and_sdk_bridge_dispatch() {
     assert!(
         saw_error,
         "ADR-005 silent model substitution must transition session to error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_live_turn_wires_isolated_mcp_config_and_refreshes_legacy_python_bridge() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (cfg, dir) = temp_config("agy-mcp-bridge");
+    let data_dir = cfg.data_dir.clone().unwrap();
+    let ws = dir.join("ws_agy_mcp");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mock_agy = dir.join("mock-agy.sh");
+    let capture_file = dir.join("captured_mcp_config.json");
+    let script = format!(
+        r#"#!/bin/sh
+GDIR=""
+for a in "$@"; do
+  case "$a" in --gemini_dir=*) GDIR="${{a#--gemini_dir=}}" ;; esac
+done
+if [ -z "$GDIR" ] || [ ! -f "$GDIR/config/mcp_config.json" ]; then
+  echo 'missing gemini_dir or mcp_config.json' >&2
+  exit 2
+fi
+cp "$GDIR/config/mcp_config.json" "{}"
+echo '{{"event":"init","conversation_id":"agy-conv-mcp-1"}}'
+echo '{{"event":"result","result":{{"conversation_id":"agy-conv-mcp-1","status":"SUCCESS","response":"AGY_MCP_WIRED_OK"}}}}'
+"#,
+        capture_file.display()
+    );
+    std::fs::write(&mock_agy, script).unwrap();
+    let mut perms = std::fs::metadata(&mock_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_agy, perms).unwrap();
+
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    state
+        .live_runner
+        .set_executable_override("antigravity-native", mock_agy.to_string_lossy());
+    let app = build_router(state.clone());
+
+    let (st, created) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "title": "Agy MCP Session",
+            "workspace": ws.to_string_lossy(),
+            "harness_override": "antigravity-native",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["id"].as_str().unwrap();
+
+    let legacy_cfg_dir = data_dir
+        .join("antigravity-native")
+        .join(sid)
+        .join("agy-home/.gemini/config");
+    std::fs::create_dir_all(&legacy_cfg_dir).unwrap();
+    std::fs::write(
+        legacy_cfg_dir.join("mcp_config.json"),
+        r#"{"mcpServers":{"omnigent":{"command":"/old/uv/python","args":["-m","omnigent"]}}}"#,
+    )
+    .unwrap();
+
+    let (ev_st, _) = json_req(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/events"),
+        Some(json!({
+            "type": "message",
+            "data": { "role": "user", "content": [{ "type": "input_text", "text": "check mcp" }] }
+        })),
+    )
+    .await;
+    assert_eq!(ev_st, StatusCode::ACCEPTED);
+
+    let mut reply_ok = false;
+    for _ in 0..80 {
+        let (_, items) = json_req(&app, "GET", &format!("/v1/sessions/{sid}/items"), None).await;
+        if items.to_string().contains("AGY_MCP_WIRED_OK") {
+            reply_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        reply_ok,
+        "mock agy should succeed with --gemini_dir MCP config"
+    );
+
+    let captured_raw = std::fs::read_to_string(&capture_file).unwrap();
+    let captured: JsonValue = serde_json::from_str(&captured_raw).unwrap();
+    let omni = &captured["mcpServers"]["omnigent"];
+    assert!(
+        !omni["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/old/uv/python"),
+        "stale legacy Python MCP command must be replaced: {captured_raw}"
+    );
+    let args = omni["args"].as_array().unwrap();
+    assert_eq!(args[0], "mcp-serve");
+    assert_eq!(args[1], "--server");
+    assert!(!args[2].as_str().unwrap().contains("0.0.0.0"));
+    assert_eq!(args[3], "--session-id");
+    assert_eq!(args[4], sid);
+    assert_eq!(
+        omni["env"]["OMNIGENT_DATA_DIR"].as_str(),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+    assert!(
+        omni["env"]["TMPDIR"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "TMPDIR should be pinned in isolated mcp_config.json env: {captured_raw}"
+    );
+
+    let settings_raw = std::fs::read_to_string(
+        data_dir
+            .join("antigravity-native")
+            .join(sid)
+            .join("agy-home/.gemini/antigravity-cli/settings.json"),
+    )
+    .unwrap();
+    assert!(settings_raw.contains("mcp(omnigent/*)"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn send_ws_masked_text(stream: &mut TcpStream, text: &str) {
+    let payload = text.as_bytes();
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x81);
+    if payload.len() < 126 {
+        frame.push(0x80 | (payload.len() as u8));
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    frame.extend_from_slice(&mask);
+    for (idx, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[idx % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
+async fn recv_ws_text_frame(stream: &mut TcpStream) -> JsonValue {
+    loop {
+        let mut hdr = [0u8; 2];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut hdr))
+            .await
+            .expect("timed out reading ws header")
+            .unwrap();
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7f;
+        let len: usize = match len_code {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.unwrap();
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.unwrap();
+                u64::from_be_bytes(ext) as usize
+            }
+            n => n as usize,
+        };
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            stream.read_exact(&mut m).await.unwrap();
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        if let Some(m) = mask {
+            for (idx, b) in payload.iter_mut().enumerate() {
+                *b ^= m[idx % 4];
+            }
+        }
+        if opcode == 0x01 {
+            return serde_json::from_slice(&payload).unwrap();
+        }
+        if opcode == 0x08 {
+            panic!("unexpected ws close frame");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_updates_watch_snapshot_child_inheritance_parent_sse_and_delete() {
+    let (cfg, dir) = temp_config("ws-updates-child");
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = serve_on_listener(listener, state).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let parent: JsonValue = client
+        .post(format!("{base}/v1/sessions"))
+        .json(&json!({ "title": "WS Parent", "workspace": dir.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let parent_id = parent["id"].as_str().unwrap().to_string();
+    let parent_host_id = parent["host_id"].as_str().unwrap().to_string();
+    assert!(!parent_host_id.is_empty());
+
+    let mut ws = TcpStream::connect(addr).await.unwrap();
+    let upgrade_req = format!(
+        "GET /v1/sessions/updates HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(upgrade_req.as_bytes()).await.unwrap();
+    let mut hdr_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    timeout(Duration::from_secs(3), async {
+        while !hdr_buf.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut byte).await.unwrap();
+            hdr_buf.push(byte[0]);
+        }
+    })
+    .await
+    .unwrap();
+    let handshake = String::from_utf8_lossy(&hdr_buf);
+    assert!(handshake.starts_with("HTTP/1.1 101"), "{handshake}");
+
+    send_ws_masked_text(
+        &mut ws,
+        &json!({ "type": "watch", "session_ids": [parent_id] }).to_string(),
+    )
+    .await;
+    let snap = recv_ws_text_frame(&mut ws).await;
+    assert_eq!(snap["type"], "snapshot");
+    assert!(
+        snap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == parent_id),
+        "snapshot missing parent: {snap}"
+    );
+
+    let mut sse_resp = client
+        .get(format!("{base}/v1/sessions/{parent_id}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+    // Create child omitting host_id and workspace to verify inheritance + notifications
+    let child_resp = client
+        .post(format!("{base}/v1/sessions"))
+        .json(&json!({
+            "title": "Inherited Child",
+            "parent_conversation_id": parent_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(child_resp.status(), reqwest::StatusCode::CREATED);
+    let child: JsonValue = child_resp.json().await.unwrap();
+    let child_id = child["id"].as_str().unwrap().to_string();
+    assert_eq!(child["host_id"].as_str(), Some(parent_host_id.as_str()));
+    assert_eq!(
+        child["workspace"].as_str(),
+        Some(dir.to_string_lossy().as_ref())
+    );
+
+    let changed = recv_ws_text_frame(&mut ws).await;
+    assert_eq!(changed["type"], "changed");
+    assert!(
+        changed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == child_id && row["parent_session_id"] == parent_id),
+        "changed frame missing child row: {changed}"
+    );
+
+    let mut sse_buf = String::new();
+    let sse_ok = timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = sse_resp.chunk().await.unwrap() {
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+            if sse_buf.contains("session.created") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        sse_ok.is_ok(),
+        "parent SSE missed session.created: {sse_buf}"
+    );
+    assert!(sse_buf.contains(&child_id), "{sse_buf}");
+
+    let status_resp = client
+        .post(format!("{base}/v1/sessions/{child_id}/events"))
+        .json(&json!({ "type": "external_session_status", "data": { "status": "running" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    let sse_upd_ok = timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = sse_resp.chunk().await.unwrap() {
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+            if sse_buf.contains("session.child_session.updated") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        sse_upd_ok.is_ok(),
+        "parent SSE missed session.child_session.updated: {sse_buf}"
+    );
+
+    let del_resp = client
+        .delete(format!("{base}/v1/sessions/{child_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+
+    let removed = recv_ws_text_frame(&mut ws).await;
+    assert_eq!(removed["type"], "removed");
+    assert!(
+        removed["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_str() == Some(child_id.as_str())),
+        "removed frame missing child_id: {removed}"
+    );
+
+    drop(ws);
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status() {
+    let (cfg, dir) = temp_config("agy-pty-sync");
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    let app = build_router(state.clone());
+
+    let (st, created) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "title": "Agy PTY Sync",
+            "workspace": dir.to_string_lossy(),
+            "harness_override": "antigravity-native",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["id"].as_str().unwrap().to_string();
+
+    state
+        .conversations()
+        .append_items(
+            &sid,
+            &[
+                rh_db::NewConversationItem {
+                    item_type: "message".to_string(),
+                    status: Some("completed".to_string()),
+                    response_id: "hist-u".to_string(),
+                    data: json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "Historical prompt" }],
+                    }),
+                    created_by: Some("local".to_string()),
+                    stable_id: None,
+                    replaces_pending_id: None,
+                },
+                rh_db::NewConversationItem {
+                    item_type: "message".to_string(),
+                    status: Some("completed".to_string()),
+                    response_id: "hist-a".to_string(),
+                    data: json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "Historical reply" }],
+                    }),
+                    created_by: Some("runner".to_string()),
+                    stable_id: None,
+                    replaces_pending_id: None,
+                },
+            ],
+        )
+        .unwrap();
+    state.metadata().set_live_status(&sid, "failed").unwrap();
+
+    let transcript_path = dir.join("transcript_full.jsonl");
+    let lines = [
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nHistorical prompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt=1\n</ADDITIONAL_METADATA>"
+        }),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-neon-high",
+            "content": "Historical reply"
+        }),
+        json!({
+            "step_index": 2,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nspawn child worker\n</USER_REQUEST>"
+        }),
+        json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-neon-high",
+            "content": "",
+            "tool_calls": [{ "name": "call_mcp_tool", "args": { "ToolName": "sys_session_create" } }]
+        }),
+        json!({
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-neon-high",
+            "content": "Spawned Hydrogen High child worker."
+        }),
+    ];
+    let body = lines
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&transcript_path, format!("{body}\n")).unwrap();
+
+    let first = rh_server::live_runner::sync_antigravity_transcript_once(
+        &state,
+        &sid,
+        "conv-ext-1",
+        &transcript_path,
+        true,
+    )
+    .await;
+    assert_eq!(first.appended_items, 3);
+    assert_eq!(first.latest_status.as_deref(), Some("idle"));
+    assert_eq!(first.reported_model.as_deref(), Some("gemini-4-neon-high"));
+
+    let second = rh_server::live_runner::sync_antigravity_transcript_once(
+        &state,
+        &sid,
+        "conv-ext-1",
+        &transcript_path,
+        true,
+    )
+    .await;
+    assert_eq!(second.appended_items, 0);
+
+    let (_, session) = json_req(&app, "GET", &format!("/v1/sessions/{sid}"), None).await;
+    assert_eq!(session["status"], "idle");
+    assert_eq!(session["reported_model"], "gemini-4-neon-high");
+    let items = session["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        5,
+        "expected 2 historical + 3 new items: {items:?}"
+    );
+    assert_eq!(items[2]["role"], "user");
+    assert_eq!(items[2]["content"][0]["text"], "spawn child worker");
+    assert_eq!(items[3]["type"], "function_call");
+    assert_eq!(items[3]["name"], "call_mcp_tool");
+    assert_eq!(items[4]["role"], "assistant");
+    assert_eq!(
+        items[4]["content"][0]["text"],
+        "Spawned Hydrogen High child worker."
     );
 
     let _ = std::fs::remove_dir_all(&dir);

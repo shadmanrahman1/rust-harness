@@ -60,6 +60,7 @@ export type FeatureKey =
   | "sandbox_profiles"
   | "usage_page"
   | "harness_install"
+  | "local_chat_turns"
   | "canvas"
   | "import_review"
   | "sidebar_grouping_ui"

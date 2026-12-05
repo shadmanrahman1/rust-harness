@@ -226,6 +226,11 @@ export function GridSessionPane({
   }, [agentTerminal]);
   const launchPending =
     state.runnerLaunchedAt != null && Date.now() - state.runnerLaunchedAt < STARTING_GRACE_S * 1000;
+  const localChatTurns = isFeatureEnabled(serverInfo, "local_chat_turns");
+  const backgroundChatActive =
+    localChatTurns &&
+    (state.sessionStatus === "running" ||
+      (state.sessionStatus !== "failed" && state.status === "streaming"));
   const terminalStartingUp =
     !agentTerminal &&
     !nativeCodingAgentForSubagentWrapper(wrapper) &&
@@ -235,11 +240,12 @@ export function GridSessionPane({
       (state.sandboxStatus != null && state.sandboxStatus.stage !== "failed") ||
       ((state.terminalPending || session?.terminalPending) &&
         ["online", "starting", "unknown"].includes(liveness.kind)) ||
-      (state.status === "streaming" && liveness.kind !== "online") ||
-      (!hadTerminal.current &&
-        liveness.kind === "online" &&
-        !!session?.createdAt &&
-        Date.now() / 1000 - session.createdAt < STARTING_GRACE_S));
+      (!localChatTurns &&
+        ((state.status === "streaming" && liveness.kind !== "online") ||
+          (!hadTerminal.current &&
+            liveness.kind === "online" &&
+            !!session?.createdAt &&
+            Date.now() / 1000 - session.createdAt < STARTING_GRACE_S))));
   const resume = useCallback(async () => {
     const result = await retrySession(sessionId);
     if (!result.recovered)
@@ -483,6 +489,7 @@ export function GridSessionPane({
         setView,
         terminalsAvailable: agentTerminal !== null,
         terminalStartingUp,
+        backgroundChatActive,
       }}
     >
       <FileViewerContext.Provider value={fileContext}>

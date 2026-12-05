@@ -14,6 +14,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
+use rh_core::platform::home_dir;
 use rh_core::{ResolvePathOptions, canonicalize_harness, resolve_paths};
 use rh_db::{
     CreateFileParams, SortOrder, StoredFile, generate_uuid_hex, normalize_uuid, now_epoch,
@@ -22,9 +23,9 @@ use rh_db::{
 use rh_harnesses::registry::DefaultAuthCheckHook;
 use rh_pty::{PtySessionConfig, TerminalEntryInfo, TerminalKey, TerminalOutputChunk};
 use rh_runner::{
-    ContentSearchOptions, FuzzySearchOptions, ListDirectoryOptions, ReadFileOptions,
-    RunnerTunnelFrame, WorkspaceFs, content_search_with_options, fuzzy_file_search_with_options,
-    git_diff, git_status, git_worktree_list,
+    ContentSearchOptions, EntryType, FuzzySearchOptions, ListDirectoryOptions, ReadFileOptions,
+    RunnerTunnelFrame, WorkspaceFs, WorkspaceFsError, content_search_with_options,
+    fuzzy_file_search_with_options, git_diff, git_status, git_worktree_list,
 };
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
@@ -149,6 +150,11 @@ pub fn resource_routes() -> Router<Arc<AppState>> {
         .route("/v1/hosts/{id}", get(get_host))
         .route("/v1/hosts/{id}/runners", post(launch_host_runner))
         .route("/v1/hosts/{id}/filesystem", get(host_filesystem))
+        .route("/v1/hosts/{id}/filesystem/", get(host_filesystem_root))
+        .route(
+            "/v1/hosts/{id}/filesystem/{*path}",
+            get(host_filesystem_path),
+        )
         .route("/v1/hosts/{id}/directories", post(host_create_directory))
         .route(
             "/v1/hosts/{id}/repositories/clone",
@@ -1305,12 +1311,126 @@ async fn ws_session_updates(State(state): State<Arc<AppState>>, ws: WebSocketUpg
     ws.on_upgrade(move |socket| handle_updates_ws(state, socket))
 }
 
+async fn build_updates_items(state: &Arc<AppState>, ids: &[String]) -> Vec<JsonValue> {
+    let mut items = Vec::with_capacity(ids.len());
+    for raw_id in ids {
+        let norm = normalize_uuid(raw_id);
+        if let Ok(Some(conv)) = state.conversations().get_conversation(&norm)
+            && let Ok(row) =
+                crate::routes_sessions::session_to_response(state, &conv, false, false, false).await
+        {
+            items.push(row);
+        }
+    }
+    items
+}
+
+async fn send_updates_frame(socket: &mut WebSocket, frame: &JsonValue) -> bool {
+    let txt = serde_json::to_string(frame).unwrap_or_else(|_| "{}".to_string());
+    socket.send(WsMessage::Text(txt.into())).await.is_ok()
+}
+
 async fn handle_updates_ws(state: Arc<AppState>, mut socket: WebSocket) {
     let mut rx = state.updates_tx.subscribe();
-    while let Ok(ev) = rx.recv().await {
-        let txt = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-        if socket.send(WsMessage::Text(txt.into())).await.is_err() {
-            break;
+    let mut watched: Vec<String> = Vec::new();
+    let heartbeat_interval = std::time::Duration::from_secs(25);
+    let mut heartbeat = tokio::time::interval(heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            incoming = socket.next() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                match msg {
+                    WsMessage::Close(_) => break,
+                    WsMessage::Text(txt) => {
+                        if let Ok(parsed) = serde_json::from_str::<JsonValue>(&txt)
+                            && parsed.get("type").and_then(JsonValue::as_str) == Some("watch")
+                        {
+                            let raw_ids = parsed
+                                .get("session_ids")
+                                .or_else(|| parsed.get("ids"))
+                                .and_then(JsonValue::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut next_watched = Vec::with_capacity(raw_ids.len());
+                            let mut seen = HashSet::new();
+                            for entry in raw_ids {
+                                if let Some(sid) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    let norm = normalize_uuid(sid);
+                                    if seen.insert(norm.clone()) {
+                                        next_watched.push(norm);
+                                    }
+                                }
+                            }
+                            watched = next_watched;
+                            let items = build_updates_items(&state, &watched).await;
+                            let snapshot = json!({ "type": "snapshot", "items": items });
+                            if !send_updates_frame(&mut socket, &snapshot).await {
+                                break;
+                            }
+                            heartbeat.reset();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            recv = rx.recv() => {
+                match recv {
+                    Ok(ev) => {
+                        let ev_type = ev.get("type").and_then(JsonValue::as_str).unwrap_or("");
+                        let outgoing: Option<JsonValue> = match ev_type {
+                            "session.created" | "session.updated" => {
+                                if let Some(sid) = ev.get("session_id").and_then(JsonValue::as_str) {
+                                    let items = build_updates_items(&state, &[sid.to_string()]).await;
+                                    if items.is_empty() {
+                                        None
+                                    } else {
+                                        Some(json!({ "type": "changed", "items": items }))
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            "session.deleted" => ev
+                                .get("session_id")
+                                .and_then(JsonValue::as_str)
+                                .map(|sid| json!({ "type": "removed", "ids": [normalize_uuid(sid)] })),
+                            "snapshot"
+                            | "changed"
+                            | "removed"
+                            | "access_changed"
+                            | "hosts_changed"
+                            | "projects_changed"
+                            | "heartbeat" => Some(ev),
+                            _ => None,
+                        };
+                        if let Some(frame) = outgoing {
+                            if !send_updates_frame(&mut socket, &frame).await {
+                                break;
+                            }
+                            heartbeat.reset();
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let items = build_updates_items(&state, &watched).await;
+                        let snapshot = json!({ "type": "snapshot", "items": items });
+                        if !send_updates_frame(&mut socket, &snapshot).await {
+                            break;
+                        }
+                        heartbeat.reset();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                if !send_updates_frame(&mut socket, &json!({ "type": "heartbeat" })).await {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1614,25 +1734,125 @@ async fn launch_host_runner(
     Ok((StatusCode::CREATED, Json(serde_json::to_value(runner)?)))
 }
 
+#[derive(Deserialize)]
+struct HostDirectoryQuery {
+    path: Option<String>,
+    limit: Option<usize>,
+    after: Option<String>,
+    before: Option<String>,
+}
+
 async fn host_filesystem(
-    AxumPath(_id): AxumPath<String>,
-    Query(query): Query<FsPathQuery>,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HostDirectoryQuery>,
 ) -> ServerResult<Json<JsonValue>> {
-    let base = query.path.map(PathBuf::from).unwrap_or_else(|| {
-        resolve_paths(&ResolvePathOptions::default())
-            .map(|p| p.data_dir)
-            .unwrap_or_else(|_| PathBuf::from("."))
-    });
-    let target = if base.exists() {
-        base
+    let path = query.path.as_deref().unwrap_or("~");
+    browse_host_directory(&state, &id, path, &query).await
+}
+
+async fn host_filesystem_root(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<HostDirectoryQuery>,
+) -> ServerResult<Json<JsonValue>> {
+    browse_host_directory(&state, &id, "/", &query).await
+}
+
+async fn host_filesystem_path(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, path)): AxumPath<(String, String)>,
+    Query(query): Query<HostDirectoryQuery>,
+) -> ServerResult<Json<JsonValue>> {
+    let path = if path.starts_with('~') || Path::new(&path).has_root() {
+        path
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+        format!("/{path}")
     };
-    let fs = WorkspaceFs::new(&target)?;
+    browse_host_directory(&state, &id, &path, &query).await
+}
+
+async fn browse_host_directory(
+    state: &AppState,
+    host_id: &str,
+    path: &str,
+    query: &HostDirectoryQuery,
+) -> ServerResult<Json<JsonValue>> {
+    if normalize_uuid(host_id) != state.host_daemon.read().await.identity().host_id {
+        return Err(ServerError::not_found("local host not found"));
+    }
+    if path.contains('\0') {
+        return Err(ServerError::bad_request("path must not contain NUL bytes"));
+    }
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=1000).contains(&limit) {
+        return Err(ServerError::unprocessable(
+            "limit must be between 1 and 1000",
+        ));
+    }
+    let path = match path {
+        "~" => home_dir().ok_or_else(|| ServerError::not_found("host home directory not found"))?,
+        path if path.starts_with("~/") || path.starts_with("~\\") => {
+            let home = home_dir()
+                .ok_or_else(|| ServerError::not_found("host home directory not found"))?;
+            home.join(path[2..].trim_start_matches(['/', '\\']))
+        }
+        path => PathBuf::from(path),
+    };
+    let target = std::path::absolute(path)?;
+    let fs = match WorkspaceFs::new(&target) {
+        Err(WorkspaceFsError::NotADirectory(_)) => {
+            return Err(ServerError::not_found("path is not a directory"));
+        }
+        result => result?,
+    };
     let listing = fs.list_directory("", ListDirectoryOptions::default())?;
+    let cursor_index = |cursor: Option<&str>| {
+        cursor.and_then(|value| {
+            listing
+                .entries
+                .iter()
+                .position(|entry| target.join(&entry.name).to_str() == Some(value))
+        })
+    };
+    let start = cursor_index(query.after.as_deref()).map_or(0, |index| index + 1);
+    let end = cursor_index(query.before.as_deref()).unwrap_or(listing.entries.len());
+    let (start, end, has_more) = if query.before.is_some() {
+        let page_start = start.max(end.saturating_sub(limit));
+        (page_start, end.max(page_start), page_start > start)
+    } else {
+        let page_end = end.min(start + limit);
+        (start, page_end, page_end < end)
+    };
+    let page = &listing.entries[start..end];
+    let data: Vec<_> = page
+        .iter()
+        .map(|entry| {
+            let path = target.join(&entry.name);
+            let (entry_type, bytes) = if entry.entry_type == EntryType::Symlink {
+                match std::fs::metadata(&path) {
+                    Ok(target) if target.is_dir() => (EntryType::Directory, None),
+                    Ok(target) if target.is_file() => (EntryType::File, Some(target.len())),
+                    _ => (EntryType::Other, None),
+                }
+            } else {
+                (entry.entry_type, entry.bytes)
+            };
+            json!({
+                "name": entry.name,
+                "path": path,
+                "type": entry_type,
+                "bytes": bytes,
+                "modified_at": entry.modified_at,
+            })
+        })
+        .collect();
     Ok(Json(json!({
+        "object": "list",
+        "data": data,
+        "has_more": has_more,
         "path": target.to_string_lossy(),
-        "entries": listing.entries,
+        "entries": page,
     })))
 }
 
@@ -1724,9 +1944,17 @@ async fn host_harness_model_options(
             json!({"id": "gpt-5.3-codex", "label": "GPT-5.3 Codex"}),
         ],
         "antigravity-native" | "antigravity" => vec![
-            json!({"id": "gemini-3.1-pro-high", "label": "Gemini 3.1 Pro (High)", "default": true}),
-            json!({"id": "gemini-3.1-pro-low", "label": "Gemini 3.1 Pro (Low)"}),
-            json!({"id": "gemini-3-flash", "label": "Gemini 3 Flash"}),
+            json!({"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "default": true}),
+            json!({"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"}),
+            json!({"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)"}),
+            json!({"id": "gemini-4-neon-low", "label": "Gemini 4 Neon (Low)"}),
+            json!({"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"}),
+            json!({"id": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (XHigh)"}),
+            json!({"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)"}),
+            json!({"id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)"}),
+            json!({"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"}),
+            json!({"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)"}),
+            json!({"id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (Low)"}),
         ],
         "opencode-native" | "opencode" => vec![
             json!({"id": "opencode/big-pickle", "label": "Big Pickle", "default": true}),

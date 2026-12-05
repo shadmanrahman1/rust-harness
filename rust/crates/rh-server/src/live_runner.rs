@@ -1,6 +1,6 @@
 //! Live CLI and ACP turn execution manager, bundle loader, streaming persistence, and cancellation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -13,7 +13,10 @@ use rh_core::{
     AgentSpec, EffortPin, ModelPin, ResolvePathOptions, parse_agent_bundle, parse_agent_spec_yaml,
     resolve_cli_binary, resolve_paths,
 };
-use rh_db::{NewConversationItem, UpdateConversationParams, generate_uuid_hex, now_epoch};
+use rh_db::{
+    NewConversationItem, SortOrder, UpdateConversationParams, generate_uuid_hex, normalize_uuid,
+    now_epoch,
+};
 use rh_harnesses::acp::{AcpAdapter, AcpAgentConfig, split_command_tokens};
 use rh_harnesses::native::{
     NativeCliKind, NativeLaunchOptions, NativeStreamParser, build_native_launch,
@@ -32,7 +35,29 @@ use crate::state::{AppState, PendingInputEntry, SseFrame};
 use crate::{ServerError, ServerResult};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_MAX_TURN_TIMEOUT_SECS: u64 = 3600;
 const CANCEL_GRACE_SECS: u64 = 2;
+
+fn resolve_turn_timeouts() -> (Duration, Duration) {
+    let explicit_inactivity = env::var("RH_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    let inactivity = Duration::from_secs(explicit_inactivity.unwrap_or(DEFAULT_TURN_TIMEOUT_SECS));
+    let max_duration = env::var("RH_MAX_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| {
+            if explicit_inactivity.is_some() {
+                inactivity
+            } else {
+                Duration::from_secs(DEFAULT_MAX_TURN_TIMEOUT_SECS).max(inactivity)
+            }
+        });
+    (inactivity, max_duration)
+}
 
 /// Parsed profile data extracted from an agent bundle or subagent YAML.
 #[derive(Debug, Clone, Default)]
@@ -796,7 +821,14 @@ pub(crate) async fn recover_native_terminal(
         .resume_id
         .as_deref()
         .and_then(|id| find_legacy_bridge_dir(state, kind, id));
-    configure_codex_delegation(state, conv, profile.as_ref(), &mut opts).await;
+    configure_native_mcp_bridge(
+        state,
+        conv,
+        profile.as_ref(),
+        req.resume_id.as_deref(),
+        &mut opts,
+    )
+    .await;
     opts.executable_override = state
         .live_runner
         .resolve_override(&harness)
@@ -806,8 +838,8 @@ pub(crate) async fn recover_native_terminal(
     if kind == NativeCliKind::OpenCode {
         // The existing adapter's server form serves the headless bridge; the PTY needs its TUI.
         command.argv.clear();
-        if let Some(id) = req.resume_id {
-            command.argv.extend(["--session".to_owned(), id]);
+        if let Some(ref id) = req.resume_id {
+            command.argv.extend(["--session".to_owned(), id.clone()]);
         }
         if let Some(pin) = req.model_pin {
             command
@@ -824,6 +856,9 @@ pub(crate) async fn recover_native_terminal(
         env_unset: command.env_unset,
         ..Default::default()
     };
+    let key_for_sync = key.clone();
+    let bridge_dir_for_sync = opts.bridge_dir.clone();
+    let ext_id_for_sync = req.resume_id.clone();
     let registry = state.terminals.clone();
     let started = tokio::task::spawn_blocking(move || registry.launch(key, config))
         .await
@@ -832,6 +867,18 @@ pub(crate) async fn recover_native_terminal(
         return Err(ServerError::conflict(
             "the harness exited before its terminal was ready",
         ));
+    }
+    if kind == NativeCliKind::Antigravity
+        && let Some(bridge_dir) = bridge_dir_for_sync
+    {
+        spawn_antigravity_transcript_sync(
+            Arc::clone(state),
+            conv.id.clone(),
+            bridge_dir,
+            ext_id_for_sync,
+            key_for_sync,
+            started.id,
+        );
     }
     Ok(json!({ "queued": false, "recovered": true, "recovery": "native_terminal_ready" }))
 }
@@ -931,12 +978,7 @@ async fn run_single_turn(
         }
     }
 
-    let timeout_secs = env::var("RH_TURN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
-    let turn_timeout = Duration::from_secs(timeout_secs);
+    let (inactivity_timeout, max_turn_timeout) = resolve_turn_timeouts();
 
     if let Some(kind) = NativeCliKind::from_harness_id(&harness) {
         return execute_native_turn(
@@ -951,7 +993,8 @@ async fn run_single_turn(
             meta.as_ref().and_then(|m| m.external_session_id.as_deref()),
             tree_guard,
             cancel_rx,
-            turn_timeout,
+            inactivity_timeout,
+            max_turn_timeout,
         )
         .await;
     }
@@ -970,7 +1013,7 @@ async fn run_single_turn(
             &req,
             permission_mode.as_deref(),
             cancel_rx,
-            turn_timeout,
+            inactivity_timeout,
         )
         .await;
     }
@@ -984,7 +1027,7 @@ async fn run_single_turn(
             sdk_kind,
             &req,
             cancel_rx,
-            turn_timeout,
+            inactivity_timeout,
         )
         .await;
     }
@@ -999,33 +1042,38 @@ async fn run_single_turn(
     false
 }
 
-async fn configure_codex_delegation(
+async fn configure_native_mcp_bridge(
     state: &AppState,
     conv: &rh_db::Conversation,
-    profile: Option<&ParsedAgentProfile>,
+    _profile: Option<&ParsedAgentProfile>,
+    existing_external_id: Option<&str>,
     opts: &mut NativeLaunchOptions,
 ) {
-    let spawn_enabled = profile.is_some_and(|p| p.spawn || !p.tools_agents.is_empty())
-        || conv.labels.get("spawn").is_some_and(|v| v == "true")
-        || env::var("RH_ENABLE_PARENT_MCP").ok().as_deref() == Some("1");
-    if opts.kind == NativeCliKind::Codex && spawn_enabled {
-        let mcp_bin = env::var("RH_MCP_BINARY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                env::current_exe()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            });
-        if let Some(bin_path) = mcp_bin {
-            let server_url = resolve_local_server_url(state).await;
-            let mcp_args = vec![
-                "mcp-serve".to_string(),
-                "--server".to_string(),
-                server_url,
-                "--session-id".to_string(),
-                conv.id.clone(),
-            ];
+    if env::var("RH_DISABLE_MCP_BRIDGE").ok().as_deref() == Some("1") {
+        return;
+    }
+    let mcp_bin = env::var("RH_MCP_BINARY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+    let Some(bin_path) = mcp_bin else {
+        return;
+    };
+    let server_url = resolve_local_server_url(state).await;
+    let mcp_args = vec![
+        "mcp-serve".to_string(),
+        "--server".to_string(),
+        server_url,
+        "--session-id".to_string(),
+        conv.id.clone(),
+    ];
+
+    match opts.kind {
+        NativeCliKind::Codex => {
             let cmd_toml = serde_json::to_string(&bin_path).unwrap_or_default();
             let args_toml = serde_json::to_string(&mcp_args).unwrap_or_default();
             opts.extra_args.extend([
@@ -1051,7 +1099,271 @@ async fn configure_codex_delegation(
                 ]);
             }
         }
+        NativeCliKind::Antigravity => {
+            if let Some(bridge_dir) = prepare_antigravity_bridge_dir(
+                state,
+                &conv.id,
+                opts.bridge_dir.as_deref(),
+                existing_external_id,
+                opts.cwd.as_deref(),
+                &bin_path,
+                &mcp_args,
+            ) {
+                opts.bridge_dir = Some(bridge_dir);
+            }
+        }
+        NativeCliKind::OpenCode if !opts.env_overrides.contains_key("OPENCODE_CONFIG_CONTENT") => {
+            let mut full_cmd = vec![bin_path];
+            full_cmd.extend(mcp_args);
+            let cfg = json!({
+                "mcp": {
+                    "omnigent": {
+                        "type": "local",
+                        "command": full_cmd,
+                        "enabled": true,
+                    }
+                }
+            });
+            if let Ok(serialized) = serde_json::to_string(&cfg) {
+                opts.env_overrides
+                    .insert("OPENCODE_CONFIG_CONTENT".to_string(), serialized);
+            }
+        }
+        _ => {}
     }
+}
+
+fn copy_dir_recursive_if_missing(src: &Path, dst: &Path) {
+    if dst.exists() || !src.is_dir() {
+        return;
+    }
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(src) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let target = dst.join(ent.file_name());
+            if p.is_dir() {
+                copy_dir_recursive_if_missing(&p, &target);
+            } else if p.is_file() {
+                let _ = fs::copy(&p, &target);
+            }
+        }
+    }
+}
+
+fn prepare_antigravity_bridge_dir(
+    state: &AppState,
+    session_id: &str,
+    existing_bridge: Option<&Path>,
+    existing_external_id: Option<&str>,
+    cwd: Option<&Path>,
+    mcp_bin: &str,
+    mcp_args: &[String],
+) -> Option<PathBuf> {
+    let bridge_dir = if let Some(existing) = existing_bridge {
+        existing.to_path_buf()
+    } else {
+        let data_dir = state
+            .config
+            .data_dir
+            .clone()
+            .or_else(|| state.artifact_dir.parent().map(Path::to_path_buf))?;
+        data_dir.join("antigravity-native").join(session_id)
+    };
+
+    let iso_gemini = bridge_dir.join("agy-home").join(".gemini");
+    let iso_cli = iso_gemini.join("antigravity-cli");
+    let iso_cache = iso_cli.join("cache");
+    let iso_cfg = iso_gemini.join("config");
+    fs::create_dir_all(&iso_cache).ok()?;
+    fs::create_dir_all(&iso_cfg).ok()?;
+
+    let real_home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .ok()
+        .map(PathBuf::from);
+    if let Some(ref home) = real_home {
+        let real_gemini = home.join(".gemini");
+        for rel in [
+            "oauth_creds.json",
+            "google_accounts.json",
+            "antigravity-cli/antigravity-oauth-token",
+            "installation_id",
+            "antigravity-cli/installation_id",
+            "antigravity-cli/cache/onboarding.json",
+            "config/import_manifest.json",
+            "config/config.json",
+        ] {
+            let src = real_gemini.join(rel);
+            if src.is_file() {
+                let dst = iso_gemini.join(rel);
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+        // Symlink user plugin and skill directories best-effort (matching upstream bridge.py)
+        // so isolated --gemini_dir sessions keep installed plugins (e.g., Notion) and skills.
+        #[cfg(unix)]
+        for rel in ["config/plugins", "antigravity-cli/skills", "skills"] {
+            let src = real_gemini.join(rel);
+            let dst = iso_gemini.join(rel);
+            if src.is_dir() && !dst.exists() && fs::symlink_metadata(&dst).is_err() {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = std::os::unix::fs::symlink(&src, &dst);
+            }
+        }
+        // Seed real settings.json once when absent so GCP/provider settings carry over.
+        let real_settings = real_gemini.join("antigravity-cli").join("settings.json");
+        let iso_settings = iso_cli.join("settings.json");
+        if real_settings.is_file() && !iso_settings.exists() {
+            let _ = fs::copy(&real_settings, &iso_settings);
+        }
+        // If resuming a session whose conversation lived in real ~/.gemini before bridge isolation,
+        // copy its conversation db & brain directory best-effort so `--conversation` finds it.
+        if let Some(ext_id) = existing_external_id.filter(|s| !s.trim().is_empty()) {
+            let iso_conv_db = iso_cli.join("conversations").join(format!("{ext_id}.db"));
+            let real_conv_db = real_gemini
+                .join("antigravity-cli")
+                .join("conversations")
+                .join(format!("{ext_id}.db"));
+            if !iso_conv_db.is_file() && real_conv_db.is_file() {
+                if let Some(p) = iso_conv_db.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let _ = fs::copy(&real_conv_db, &iso_conv_db);
+                for suffix in ["db-wal", "db-shm"] {
+                    let real_sidecar = real_gemini
+                        .join("antigravity-cli")
+                        .join("conversations")
+                        .join(format!("{ext_id}.{suffix}"));
+                    if real_sidecar.is_file() {
+                        let iso_sidecar = iso_cli
+                            .join("conversations")
+                            .join(format!("{ext_id}.{suffix}"));
+                        let _ = fs::copy(&real_sidecar, &iso_sidecar);
+                    }
+                }
+                let real_brain = real_gemini
+                    .join("antigravity-cli")
+                    .join("brain")
+                    .join(ext_id);
+                let iso_brain = iso_cli.join("brain").join(ext_id);
+                copy_dir_recursive_if_missing(&real_brain, &iso_brain);
+            }
+        }
+    }
+
+    // Ensure onboarding marker exists so headless agy never stalls on the first-run wizard.
+    let onboarding_path = iso_cache.join("onboarding.json");
+    if !onboarding_path.is_file() {
+        let _ = fs::write(
+            &onboarding_path,
+            r#"{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":true,"onboardingComplete":true}"#,
+        );
+    }
+    let migrated_marker = iso_cfg.join(".migrated");
+    if !migrated_marker.exists() {
+        let _ = fs::write(&migrated_marker, b"");
+    }
+
+    // Merge permissions.allow ("mcp(omnigent/*)") and trustedWorkspaces into isolated settings.json.
+    let settings_path = iso_cli.join("settings.json");
+    let mut settings: serde_json::Map<String, JsonValue> = fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<JsonValue>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let perms_entry = settings
+        .entry("permissions".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(perms_obj) = perms_entry.as_object_mut() {
+        let allow_entry = perms_obj
+            .entry("allow".to_string())
+            .or_insert_with(|| json!([]));
+        if let Some(arr) = allow_entry.as_array_mut()
+            && !arr.iter().any(|v| v.as_str() == Some("mcp(omnigent/*)"))
+        {
+            arr.push(json!("mcp(omnigent/*)"));
+        }
+    }
+    if let Some(ws) = cwd {
+        let ws_key = fs::canonicalize(ws)
+            .unwrap_or_else(|_| ws.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let trusted_entry = settings
+            .entry("trustedWorkspaces".to_string())
+            .or_insert_with(|| json!([]));
+        if let Some(arr) = trusted_entry.as_array_mut()
+            && !arr.iter().any(|v| v.as_str() == Some(ws_key.as_str()))
+        {
+            arr.push(json!(ws_key));
+        }
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&JsonValue::Object(settings)) {
+        let _ = fs::write(&settings_path, format!("{text}\n"));
+    }
+
+    // Always write/refresh config/mcp_config.json with the active Rust Harness mcp-serve command,
+    // merging user ~/.gemini/config/mcp_config.json underneath and replacing stale legacy Python entries.
+    let mut servers = serde_json::Map::new();
+    if let Some(ref home) = real_home {
+        let user_mcp_path = home.join(".gemini").join("config").join("mcp_config.json");
+        if let Ok(raw) = fs::read_to_string(&user_mcp_path)
+            && let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw)
+            && let Some(user_servers) = parsed.get("mcpServers").and_then(JsonValue::as_object)
+        {
+            for (k, v) in user_servers {
+                servers.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut mcp_env = serde_json::Map::new();
+    mcp_env.insert(
+        "TMPDIR".to_string(),
+        json!(env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string())),
+    );
+    if let Some(ref home) = real_home {
+        mcp_env.insert(
+            "HOME".to_string(),
+            json!(home.to_string_lossy().into_owned()),
+        );
+    }
+    if let Some(data_dir) = state
+        .config
+        .data_dir
+        .clone()
+        .or_else(|| state.artifact_dir.parent().map(Path::to_path_buf))
+    {
+        mcp_env.insert(
+            "OMNIGENT_DATA_DIR".to_string(),
+            json!(data_dir.to_string_lossy().into_owned()),
+        );
+    }
+    servers.insert(
+        "omnigent".to_string(),
+        json!({
+            "command": mcp_bin,
+            "args": mcp_args,
+            "env": JsonValue::Object(mcp_env),
+        }),
+    );
+    let mcp_payload = json!({ "mcpServers": JsonValue::Object(servers) });
+    if let Ok(text) = serde_json::to_string_pretty(&mcp_payload) {
+        let mcp_path = iso_cfg.join("mcp_config.json");
+        let tmp_path = iso_cfg.join("mcp_config.json.tmp");
+        if fs::write(&tmp_path, format!("{text}\n")).is_ok() {
+            let _ = fs::rename(&tmp_path, &mcp_path);
+        }
+    }
+
+    Some(bridge_dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1067,10 +1379,10 @@ async fn execute_native_turn(
     existing_external_id: Option<&str>,
     tree_guard: &Arc<StdMutex<Option<ProcessTreeGuard>>>,
     cancel_rx: &mut watch::Receiver<bool>,
-    turn_timeout: Duration,
+    inactivity_timeout: Duration,
+    max_turn_timeout: Duration,
 ) -> bool {
     let mut opts = NativeLaunchOptions::from_request(kind, req);
-    // Preserve owner's WSL `~/.gemini` auth for Antigravity by keeping `bridge_dir = None`.
     opts.bridge_dir = None;
 
     if let Some(ext_id) = existing_external_id.filter(|s| !s.trim().is_empty())
@@ -1087,7 +1399,7 @@ async fn execute_native_turn(
         opts.bridge_dir = find_legacy_bridge_dir(state, kind, ext_id);
     }
 
-    configure_codex_delegation(state, conv, profile, &mut opts).await;
+    configure_native_mcp_bridge(state, conv, profile, existing_external_id, &mut opts).await;
 
     opts.executable_override = state
         .live_runner
@@ -1149,11 +1461,13 @@ async fn execute_native_turn(
     }
 
     let mut parser = NativeStreamParser::new(kind);
-    let deadline = tokio::time::sleep(turn_timeout);
-    tokio::pin!(deadline);
+    let inactivity_deadline = tokio::time::sleep(inactivity_timeout);
+    tokio::pin!(inactivity_deadline);
+    let hard_deadline = tokio::time::sleep(max_turn_timeout);
+    tokio::pin!(hard_deadline);
 
     let mut cancelled = false;
-    let mut timed_out = false;
+    let mut timeout_reason: Option<String> = None;
     let mut finished_on_stream = false;
     let mut persisted_ext_id = false;
     let mut persisted_reported_model = false;
@@ -1168,8 +1482,19 @@ async fn execute_native_turn(
                     break;
                 }
             }
-            _ = &mut deadline => {
-                timed_out = true;
+            _ = &mut inactivity_deadline => {
+                timeout_reason = Some(format!(
+                    "harness turn timed out after {}s of inactivity",
+                    inactivity_timeout.as_secs()
+                ));
+                terminate_guard_blocking(tree_guard).await;
+                break;
+            }
+            _ = &mut hard_deadline => {
+                timeout_reason = Some(format!(
+                    "harness turn exceeded max duration of {}s",
+                    max_turn_timeout.as_secs()
+                ));
                 terminate_guard_blocking(tree_guard).await;
                 break;
             }
@@ -1177,6 +1502,9 @@ async fn execute_native_turn(
                 let Some(line) = maybe_line else {
                     break;
                 };
+                inactivity_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + inactivity_timeout);
                 let events = parser.feed_line(&line);
                 if !persisted_ext_id && let Some(ref ext) = parser.external_session_id {
                     let _ = state.metadata().set_external_session_id(session_id, ext);
@@ -1210,8 +1538,18 @@ async fn execute_native_turn(
                     tokio::pin!(grace);
                     loop {
                         tokio::select! {
-                            _ = &mut deadline => {
-                                timed_out = true;
+                            _ = &mut inactivity_deadline => {
+                                timeout_reason = Some(format!(
+                                    "harness turn timed out after {}s of inactivity",
+                                    inactivity_timeout.as_secs()
+                                ));
+                                break;
+                            }
+                            _ = &mut hard_deadline => {
+                                timeout_reason = Some(format!(
+                                    "harness turn exceeded max duration of {}s",
+                                    max_turn_timeout.as_secs()
+                                ));
                                 break;
                             }
                             _ = &mut grace => {
@@ -1234,7 +1572,7 @@ async fn execute_native_turn(
                             }
                         }
                     }
-                    if !timed_out {
+                    if timeout_reason.is_none() {
                         finished_on_stream = true;
                     }
                     terminate_guard_blocking(tree_guard).await;
@@ -1261,14 +1599,8 @@ async fn execute_native_turn(
         return true;
     }
 
-    if timed_out {
-        persist_turn_error(
-            state,
-            session_id,
-            response_id,
-            &format!("harness turn timed out after {}s", turn_timeout.as_secs()),
-        )
-        .await;
+    if let Some(reason) = timeout_reason {
+        persist_turn_error(state, session_id, response_id, &reason).await;
         return false;
     }
 
@@ -1845,6 +2177,440 @@ async fn emit_session_status(
         )
         .await;
     publish_child_session_update(state, session_id, Some(status)).await;
+    state.broadcast_session_update(json!({
+        "type": "session.updated",
+        "session_id": session_id,
+    }));
+}
+
+fn extract_agy_user_request(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after_tag = &raw[start + "<USER_REQUEST>".len()..];
+        let body = if let Some(end) = after_tag.find("</USER_REQUEST>") {
+            &after_tag[..end]
+        } else {
+            after_tag
+        };
+        return body.trim().to_string();
+    }
+    raw.trim().to_string()
+}
+
+fn deterministic_agy_step_uuid(ext_id: &str, step_index: u64, suffix: &str) -> String {
+    let key = format!("agy_step:{ext_id}:{step_index}:{suffix}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
+        .simple()
+        .to_string()
+}
+
+fn norm_msg_prefix(text: &str) -> String {
+    text.trim().chars().take(160).collect()
+}
+
+fn resolve_agy_transcript_path(
+    bridge_dir: &Path,
+    external_session_id: Option<&str>,
+) -> Option<(String, PathBuf)> {
+    let brain_root = bridge_dir
+        .join("agy-home")
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain");
+    if let Some(ext) = external_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        for fname in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let p = brain_root
+                .join(ext)
+                .join(".system_generated")
+                .join("logs")
+                .join(fname);
+            if p.is_file() {
+                return Some((ext.to_string(), p));
+            }
+        }
+    }
+    let entries = fs::read_dir(&brain_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, String, PathBuf)> = None;
+    for ent in entries.flatten() {
+        let dir_path = ent.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let dir_name = ent.file_name().to_string_lossy().into_owned();
+        for fname in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let candidate = dir_path.join(".system_generated").join("logs").join(fname);
+            if let Ok(meta) = fs::metadata(&candidate)
+                && meta.is_file()
+            {
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(best_t, _, _)| mtime > *best_t) {
+                    best = Some((mtime, dir_name.clone(), candidate));
+                }
+                break;
+            }
+        }
+    }
+    best.map(|(_, ext, path)| (ext, path))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgyTranscriptSyncResult {
+    pub appended_items: usize,
+    pub latest_status: Option<String>,
+    pub reported_model: Option<String>,
+}
+
+fn push_agy_tool_call_items(
+    ext_id: &str,
+    step_index: u64,
+    tool_calls: &[JsonValue],
+    synced_ids: &HashSet<String>,
+    to_append: &mut Vec<NewConversationItem>,
+) {
+    for (tc_idx, tc) in tool_calls.iter().enumerate() {
+        let tc_sid = deterministic_agy_step_uuid(ext_id, step_index, &format!("tc_{tc_idx}"));
+        if synced_ids.contains(&tc_sid) {
+            continue;
+        }
+        let name = tc.get("name").and_then(JsonValue::as_str).unwrap_or("tool");
+        let args_val = tc
+            .get("args")
+            .or_else(|| tc.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let args_str = match args_val {
+            JsonValue::String(s) => s,
+            other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
+        };
+        to_append.push(NewConversationItem {
+            item_type: "function_call".to_string(),
+            status: Some("completed".to_string()),
+            response_id: deterministic_agy_step_uuid(ext_id, step_index, "resp"),
+            data: json!({
+                "type": "function_call",
+                "call_id": tc_sid,
+                "name": name,
+                "arguments": args_str,
+            }),
+            created_by: Some("runner".to_string()),
+            stable_id: Some(tc_sid),
+            replaces_pending_id: None,
+        });
+    }
+}
+
+/// Sync new `USER_INPUT` / `PLANNER_RESPONSE` turns from an `agy` `transcript*.jsonl` file into
+/// `chat.db`, deduplicating against pre-existing items and deterministic `stable_id`s.
+pub async fn sync_antigravity_transcript_once(
+    state: &Arc<AppState>,
+    session_id: &str,
+    ext_id: &str,
+    transcript_path: &Path,
+    pty_alive: bool,
+) -> AgyTranscriptSyncResult {
+    let mut result = AgyTranscriptSyncResult::default();
+    let Ok(raw) = fs::read_to_string(transcript_path) else {
+        return result;
+    };
+
+    let mut rows: Vec<JsonValue> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<JsonValue>(trimmed) {
+            rows.push(v);
+        }
+    }
+    if rows.is_empty() {
+        return result;
+    }
+
+    // Collect every deterministic step UUID that could come from this transcript so we can exclude
+    // already-synced items when matching pre-PTY historical turns.
+    let mut transcript_step_ids = HashSet::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let step_index = row
+            .get("step_index")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(idx as u64);
+        transcript_step_ids.insert(deterministic_agy_step_uuid(ext_id, step_index, "user"));
+        transcript_step_ids.insert(deterministic_agy_step_uuid(ext_id, step_index, "asst"));
+        if let Some(tcs) = row.get("tool_calls").and_then(JsonValue::as_array) {
+            for tc_idx in 0..tcs.len() {
+                transcript_step_ids.insert(deterministic_agy_step_uuid(
+                    ext_id,
+                    step_index,
+                    &format!("tc_{tc_idx}"),
+                ));
+            }
+        }
+    }
+
+    let existing_items = state
+        .conversations()
+        .list_items(session_id, 1000, None, None, SortOrder::Asc, None)
+        .map(|p| p.data)
+        .unwrap_or_default();
+
+    let mut synced_ids = HashSet::new();
+    let mut historical_counts: HashMap<(&'static str, String), usize> = HashMap::new();
+    for item in &existing_items {
+        let norm_id = normalize_uuid(&item.id);
+        if transcript_step_ids.contains(&norm_id) {
+            synced_ids.insert(norm_id);
+            continue;
+        }
+        if item.item_type == "message"
+            && let Some(role) = item.data.get("role").and_then(JsonValue::as_str)
+            && let Some(text) = item
+                .data
+                .get("content")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|b| b.get("text"))
+                .and_then(JsonValue::as_str)
+        {
+            let prefix = norm_msg_prefix(text);
+            if !prefix.is_empty() {
+                let role_key = if role == "user" { "user" } else { "assistant" };
+                *historical_counts.entry((role_key, prefix)).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut to_append: Vec<NewConversationItem> = Vec::new();
+    let mut seen_new_turn = false;
+    let mut latest_model: Option<String> = None;
+    let mut latest_turn_phase: Option<&'static str> = None;
+
+    for (idx, row) in rows.iter().enumerate() {
+        let step_index = row
+            .get("step_index")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(idx as u64);
+        let row_type = row.get("type").and_then(JsonValue::as_str).unwrap_or("");
+        let source = row.get("source").and_then(JsonValue::as_str).unwrap_or("");
+        let status = row.get("status").and_then(JsonValue::as_str).unwrap_or("");
+
+        if row_type == "USER_INPUT" && source == "USER_EXPLICIT" {
+            let raw_content = row.get("content").and_then(JsonValue::as_str).unwrap_or("");
+            let text = extract_agy_user_request(raw_content);
+            if text.is_empty() {
+                continue;
+            }
+            latest_turn_phase = Some("running");
+            let prefix = norm_msg_prefix(&text);
+            if let Some(cnt) = historical_counts.get_mut(&("user", prefix))
+                && *cnt > 0
+            {
+                *cnt -= 1;
+                continue;
+            }
+            seen_new_turn = true;
+            let sid = deterministic_agy_step_uuid(ext_id, step_index, "user");
+            if !synced_ids.contains(&sid) {
+                to_append.push(NewConversationItem {
+                    item_type: "message".to_string(),
+                    status: Some("completed".to_string()),
+                    response_id: deterministic_agy_step_uuid(ext_id, step_index, "resp_user"),
+                    data: json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": text }],
+                    }),
+                    created_by: Some("local".to_string()),
+                    stable_id: Some(sid),
+                    replaces_pending_id: None,
+                });
+            }
+        } else if row_type == "PLANNER_RESPONSE" && source == "MODEL" {
+            if let Some(m) = row
+                .get("model")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                latest_model = Some(m.to_string());
+            }
+            if !status.is_empty() && status != "DONE" {
+                latest_turn_phase = Some("running");
+                continue;
+            }
+            let content = row
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let tool_calls = row
+                .get("tool_calls")
+                .and_then(JsonValue::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            if !content.is_empty() {
+                latest_turn_phase = Some("idle");
+                let prefix = norm_msg_prefix(content);
+                if let Some(cnt) = historical_counts.get_mut(&("assistant", prefix))
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                    continue;
+                }
+                seen_new_turn = true;
+                push_agy_tool_call_items(
+                    ext_id,
+                    step_index,
+                    &tool_calls,
+                    &synced_ids,
+                    &mut to_append,
+                );
+                let asst_sid = deterministic_agy_step_uuid(ext_id, step_index, "asst");
+                if !synced_ids.contains(&asst_sid) {
+                    to_append.push(NewConversationItem {
+                        item_type: "message".to_string(),
+                        status: Some("completed".to_string()),
+                        response_id: deterministic_agy_step_uuid(ext_id, step_index, "resp"),
+                        data: json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": content }],
+                        }),
+                        created_by: Some("runner".to_string()),
+                        stable_id: Some(asst_sid),
+                        replaces_pending_id: None,
+                    });
+                }
+            } else if seen_new_turn && !tool_calls.is_empty() {
+                latest_turn_phase = Some("running");
+                push_agy_tool_call_items(
+                    ext_id,
+                    step_index,
+                    &tool_calls,
+                    &synced_ids,
+                    &mut to_append,
+                );
+            }
+        }
+    }
+
+    if let Ok(Some(conv)) = state.conversations().get_conversation(session_id) {
+        if conv.external_session_id.as_deref() != Some(ext_id) {
+            let _ = state.metadata().set_external_session_id(session_id, ext_id);
+        }
+        if let Some(ref model) = latest_model
+            && conv.reported_model.as_deref() != Some(model.as_str())
+        {
+            let _ = state.conversations().update_conversation(
+                session_id,
+                UpdateConversationParams {
+                    reported_model: Some(model.clone()),
+                    ..Default::default()
+                },
+            );
+            result.reported_model = Some(model.clone());
+        }
+    }
+
+    if !to_append.is_empty()
+        && let Ok(appended) = state.conversations().append_items(session_id, &to_append)
+    {
+        for item in &appended {
+            let item_norm = normalize_uuid(&item.id);
+            if synced_ids.insert(item_norm) {
+                result.appended_items += 1;
+                state
+                    .publish_sse(
+                        session_id,
+                        SseFrame {
+                            event_name: Some("response.output_item.done".to_string()),
+                            payload: json!({
+                                "type": "response.output_item.done",
+                                "item": item_to_json(item),
+                            }),
+                            terminal: false,
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+
+    let desired_status = match latest_turn_phase {
+        Some("running") if pty_alive => Some("running"),
+        Some("idle") => Some("idle"),
+        _ => None,
+    };
+    if let Some(next_status) = desired_status
+        && let Ok(Some(conv)) = state.conversations().get_conversation(session_id)
+    {
+        let current = conv.live_status.as_deref().unwrap_or("idle");
+        let should_update = if next_status == "idle" {
+            current != "idle"
+        } else {
+            current != "running" && result.appended_items > 0
+        };
+        if should_update || result.appended_items > 0 || result.reported_model.is_some() {
+            if should_update {
+                let _ = state.metadata().set_live_status(session_id, next_status);
+                emit_session_status(state, session_id, next_status, next_status == "idle").await;
+                result.latest_status = Some(next_status.to_string());
+            } else {
+                state.broadcast_session_update(json!({
+                    "type": "session.updated",
+                    "session_id": session_id,
+                }));
+            }
+        }
+    }
+
+    result
+}
+
+fn spawn_antigravity_transcript_sync(
+    state: Arc<AppState>,
+    session_id: String,
+    bridge_dir: PathBuf,
+    external_session_id: Option<String>,
+    terminal_key: TerminalKey,
+    expected_instance_id: uuid::Uuid,
+) {
+    tokio::spawn(async move {
+        let mut last_path: Option<PathBuf> = None;
+        let mut last_len: Option<u64> = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(term) = state.terminals.get(&terminal_key) else {
+                break;
+            };
+            if term.id != expected_instance_id {
+                break;
+            }
+            let alive = term.is_alive();
+            if let Some((ext_id, path)) =
+                resolve_agy_transcript_path(&bridge_dir, external_session_id.as_deref())
+            {
+                let cur_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let changed =
+                    last_path.as_ref() != Some(&path) || last_len != Some(cur_len) || !alive;
+                if changed {
+                    let _ = sync_antigravity_transcript_once(
+                        &state,
+                        &session_id,
+                        &ext_id,
+                        &path,
+                        alive,
+                    )
+                    .await;
+                    last_path = Some(path);
+                    last_len = Some(cur_len);
+                }
+            }
+            if !alive {
+                break;
+            }
+        }
+    });
 }
 
 async fn terminate_guard_blocking(tree_guard: &Arc<StdMutex<Option<ProcessTreeGuard>>>) {
@@ -1879,9 +2645,21 @@ async fn resolve_local_server_url(state: &AppState) -> String {
         return url;
     }
     if let Some(addr) = state.bound_addr.read().await.as_deref() {
-        return format!("http://{addr}");
+        let normalized = if let Some(rest) = addr.strip_prefix("0.0.0.0:") {
+            format!("127.0.0.1:{rest}")
+        } else if let Some(rest) = addr.strip_prefix("[::]:") {
+            format!("[::1]:{rest}")
+        } else {
+            addr.to_string()
+        };
+        return format!("http://{normalized}");
     }
-    format!("http://{}:{}", state.config.host, state.config.port)
+    let host = match state.config.host.as_str() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "[::1]",
+        other => other,
+    };
+    format!("http://{host}:{}", state.config.port)
 }
 
 fn resolve_harness_executable(default_bin: &str, harness: &str) -> Option<String> {
@@ -2017,4 +2795,155 @@ fn dir_contains_filename_token(dir: &Path, token: &str, depth: usize) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_agy_user_request_parses_tagged_and_plain_inputs() {
+        let tagged = "<USER_REQUEST>\n  spawn child worker\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt=1\n</ADDITIONAL_METADATA>";
+        assert_eq!(extract_agy_user_request(tagged), "spawn child worker");
+        assert_eq!(extract_agy_user_request("  plain text  "), "plain text");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_native_turn_resets_inactivity_deadline_on_stdout_and_times_out_when_silent() {
+        use crate::ServerConfig;
+        use rh_db::CreateConversationParams;
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("rh-inactivity-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            database_uri: Some(format!("sqlite:///{}/chat.db", dir.display())),
+            artifact_dir: Some(dir.join("artifacts")),
+            config_home: Some(dir.join("config")),
+            data_dir: Some(dir.join("data")),
+            web_ui_dir: None,
+            base_path: String::new(),
+            auth_mode: "none".to_string(),
+            scheduler_enabled: true,
+            hide_cost: false,
+        };
+        let state = Arc::new(AppState::from_config(cfg).unwrap());
+
+        // 1. Active script emits lines every 0.6s (total ~1.2s > 1s inactivity timeout) -> succeeds
+        let active_script = dir.join("mock-active.sh");
+        std::fs::write(
+            &active_script,
+            r#"#!/bin/sh
+sleep 0.6
+echo '{"method":"item/agentMessage/delta","params":{"delta":"part1 "}}'
+sleep 0.6
+echo '{"method":"item/agentMessage/delta","params":{"delta":"part2"}}'
+echo '{"method":"turn/completed","params":{}}'
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&active_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&active_script, perms).unwrap();
+        state
+            .live_runner
+            .set_executable_override("codex-native", active_script.to_string_lossy());
+
+        let conv1 = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                title: Some("Active Turn".to_string()),
+                workspace: Some(dir.to_string_lossy().into_owned()),
+                harness_override: Some("codex-native".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let req1 = HarnessLaunchRequest::new("codex-native", "hi");
+        let tree1 = Arc::new(StdMutex::new(None));
+        let (_tx1, mut cancel1) = watch::channel(false);
+        let ok1 = execute_native_turn(
+            &state,
+            &conv1.id,
+            "resp1",
+            "codex-native",
+            NativeCliKind::Codex,
+            &req1,
+            None,
+            &conv1,
+            None,
+            &tree1,
+            &mut cancel1,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!ok1);
+        let items1 = state
+            .conversations()
+            .list_items(&conv1.id, 10, None, None, SortOrder::Asc, None)
+            .unwrap()
+            .data;
+        assert!(
+            items1
+                .iter()
+                .any(|it| it.data.to_string().contains("part1 part2")),
+            "expected completed active turn output: {items1:?}"
+        );
+
+        // 2. Silent script hangs > 1s -> times out with inactivity message
+        let silent_script = dir.join("mock-silent.sh");
+        std::fs::write(&silent_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut perms2 = std::fs::metadata(&silent_script).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&silent_script, perms2).unwrap();
+        state
+            .live_runner
+            .set_executable_override("codex-native", silent_script.to_string_lossy());
+
+        let conv2 = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                title: Some("Silent Turn".to_string()),
+                workspace: Some(dir.to_string_lossy().into_owned()),
+                harness_override: Some("codex-native".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let req2 = HarnessLaunchRequest::new("codex-native", "hi");
+        let tree2 = Arc::new(StdMutex::new(None));
+        let (_tx2, mut cancel2) = watch::channel(false);
+        let ok2 = execute_native_turn(
+            &state,
+            &conv2.id,
+            "resp2",
+            "codex-native",
+            NativeCliKind::Codex,
+            &req2,
+            None,
+            &conv2,
+            None,
+            &tree2,
+            &mut cancel2,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!ok2);
+        let items2 = state
+            .conversations()
+            .list_items(&conv2.id, 10, None, None, SortOrder::Asc, None)
+            .unwrap()
+            .data;
+        assert!(
+            items2
+                .iter()
+                .any(|it| it.data.to_string().contains("of inactivity")),
+            "expected inactivity timeout error: {items2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

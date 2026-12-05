@@ -117,16 +117,24 @@ pub async fn handle_rpc_request(
     }
 
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "tools": { "listChanged": false }
-            },
-            "serverInfo": {
-                "name": "omnigent-mcp",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
-        })),
+        "initialize" => {
+            let proto = params
+                .get("protocolVersion")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("2024-11-05");
+            Ok(json!({
+                "protocolVersion": proto,
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "omnigent-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => {
@@ -168,6 +176,7 @@ fn mcp_tool_definitions() -> Vec<JsonValue> {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
+                    "agent": { "type": "string" },
                     "agent_id": { "type": "string" },
                     "sub_agent_name": { "type": "string" },
                     "harness": { "type": "string" },
@@ -251,8 +260,13 @@ fn mcp_tool_definitions() -> Vec<JsonValue> {
         }),
         json!({
             "name": "sys_list_models",
-            "description": "List available harnesses and capabilities supported by the Rust Harness server.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List available harnesses, capabilities, and supported model IDs (e.g. gemini-4-hydrogen-high) on the Rust Harness server.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "harness": { "type": "string" }
+                }
+            }
         }),
     ]
 }
@@ -274,7 +288,7 @@ async fn dispatch_tool_call(
         "sys_session_get_info" => tool_session_get_info(client, base, args).await,
         "sys_session_get_history" => tool_session_get_history(client, base, args).await,
         "sys_session_close" => tool_session_close(client, base, args).await,
-        "sys_list_models" => tool_list_models(client, base).await,
+        "sys_list_models" => tool_list_models(client, base, args).await,
         other => Err(format!("unknown MCP tool {other:?}")),
     };
     match res {
@@ -362,8 +376,28 @@ async fn tool_session_create(
     if let Some(title) = args.get("title").and_then(JsonValue::as_str) {
         body.insert("title".to_string(), json!(title));
     }
-    if let Some(aid) = args.get("agent_id").and_then(JsonValue::as_str) {
-        body.insert("agent_id".to_string(), json!(aid));
+    if let Some(raw_agent) = args
+        .get("agent_id")
+        .or_else(|| args.get("agent"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let mut resolved_id = raw_agent.to_string();
+        if let Ok(resp) = client.get(format!("{base}/v1/agents")).send().await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<JsonValue>().await
+            && let Some(arr) = val.get("data").and_then(JsonValue::as_array)
+            && let Some(found) = arr.iter().find(|a| {
+                a.get("id").and_then(JsonValue::as_str) == Some(raw_agent)
+                    || a.get("name")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(raw_agent))
+            })
+            && let Some(id_str) = found.get("id").and_then(JsonValue::as_str)
+        {
+            resolved_id = id_str.to_string();
+        }
+        body.insert("agent_id".to_string(), json!(resolved_id));
     }
     if let Some(sub) = args.get("sub_agent_name").and_then(JsonValue::as_str) {
         body.insert("sub_agent_name".to_string(), json!(sub));
@@ -775,13 +809,56 @@ async fn tool_session_close(
     resp.json().await.map_err(|e| e.to_string())
 }
 
-async fn tool_list_models(client: &reqwest::Client, base: &str) -> Result<JsonValue, String> {
+async fn tool_list_models(
+    client: &reqwest::Client,
+    base: &str,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    if let Some(h) = args
+        .get("harness")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resp = client
+            .get(format!("{base}/v1/hosts/local/harnesses/{h}/model-options"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        return resp.json().await.map_err(|e| e.to_string());
+    }
     let resp = client
         .get(format!("{base}/v1/harnesses"))
         .send()
         .await
         .map_err(|e| e.to_string())?;
-    resp.json().await.map_err(|e| e.to_string())
+    let mut harnesses_val: JsonValue = resp.json().await.map_err(|e| e.to_string())?;
+    let mut models_by_harness = serde_json::Map::new();
+    for h in [
+        "antigravity-native",
+        "codex-native",
+        "opencode-native",
+        "claude-native",
+        "acp:github-copilot-cli",
+    ] {
+        if let Ok(r) = client
+            .get(format!("{base}/v1/hosts/local/harnesses/{h}/model-options"))
+            .send()
+            .await
+            && r.status().is_success()
+            && let Ok(v) = r.json::<JsonValue>().await
+            && let Some(models) = v.get("models")
+        {
+            models_by_harness.insert(h.to_string(), models.clone());
+        }
+    }
+    if let Some(obj) = harnesses_val.as_object_mut() {
+        obj.insert(
+            "models_by_harness".to_string(),
+            JsonValue::Object(models_by_harness),
+        );
+    }
+    Ok(harnesses_val)
 }
 
 #[cfg(test)]
@@ -825,7 +902,7 @@ mod tests {
             .unwrap();
         let parent_id = parent["id"].as_str().unwrap().to_string();
 
-        // 1. Handshake & notification suppression
+        // 1. Handshake & notification suppression (default + client-negotiated protocolVersion)
         let init = handle_rpc_request(
             &client,
             &base,
@@ -835,6 +912,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "omnigent-mcp");
+        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+
+        let init_negotiated = handle_rpc_request(
+            &client,
+            &base,
+            &parent_id,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(init_negotiated["result"]["protocolVersion"], "2025-03-26");
 
         let notif = handle_rpc_request(
             &client,
@@ -962,6 +1055,69 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(close_call["result"]["isError"], false);
+
+        // 5. sys_list_models returns model options including gemini-4-hydrogen-high
+        let agy_models_call = handle_rpc_request(
+            &client,
+            &base,
+            &parent_id,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "sys_list_models",
+                    "arguments": { "harness": "antigravity-native" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(agy_models_call["result"]["isError"], false);
+        let agy_models_payload: JsonValue = serde_json::from_str(
+            agy_models_call["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            agy_models_payload["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "gemini-4-hydrogen-high")
+        );
+
+        let all_models_call = handle_rpc_request(
+            &client,
+            &base,
+            &parent_id,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "sys_list_models",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_models_call["result"]["isError"], false);
+        let all_models_payload: JsonValue = serde_json::from_str(
+            all_models_call["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            all_models_payload["models_by_harness"]["antigravity-native"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "gemini-4-hydrogen-high")
+        );
 
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

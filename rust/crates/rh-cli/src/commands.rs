@@ -709,14 +709,36 @@ async fn handle_session(action: SessionAction, server_url: &str) -> Result<()> {
             agent_id,
             title,
             workspace,
+            parent_session_id,
+            harness,
+            model,
+            reasoning_effort,
         } => {
+            let mut payload = serde_json::Map::new();
+            if let Some(v) = agent_id {
+                payload.insert("agent_id".to_string(), json!(v));
+            }
+            if let Some(v) = title {
+                payload.insert("title".to_string(), json!(v));
+            }
+            if let Some(v) = workspace {
+                payload.insert("workspace".to_string(), json!(v));
+            }
+            if let Some(v) = parent_session_id {
+                payload.insert("parent_conversation_id".to_string(), json!(v));
+            }
+            if let Some(v) = harness {
+                payload.insert("harness_override".to_string(), json!(v));
+            }
+            if let Some(v) = model {
+                payload.insert("model_override".to_string(), json!(v));
+            }
+            if let Some(v) = reasoning_effort {
+                payload.insert("reasoning_effort".to_string(), json!(v));
+            }
             let resp = client
                 .post(format!("{base}/v1/sessions"))
-                .json(&json!({
-                    "agent_id": agent_id,
-                    "title": title,
-                    "workspace": workspace,
-                }))
+                .json(&JsonValue::Object(payload))
                 .send()
                 .await?;
             let body: JsonValue = resp.json().await?;
@@ -1395,6 +1417,35 @@ mod tests {
         assert!(matches!(
             s.command,
             Some(Commands::Start(args)) if args.port == 6767 && !args.foreground
+        ));
+
+        let sc = Cli::try_parse_from([
+            "omni",
+            "session",
+            "create",
+            "--parent-session-id",
+            "parent123",
+            "--harness",
+            "antigravity-native",
+            "--model",
+            "hydrogen",
+            "--reasoning-effort",
+            "high",
+            "--title",
+            "Child Worker",
+        ])
+        .unwrap();
+        assert!(matches!(
+            sc.command,
+            Some(Commands::Session {
+                action: SessionAction::Create {
+                    parent_session_id: Some(ref p),
+                    harness: Some(ref h),
+                    model: Some(ref m),
+                    reasoning_effort: Some(ref e),
+                    ..
+                }
+            }) if p == "parent123" && h == "antigravity-native" && m == "hydrogen" && e == "high"
         ));
 
         let h = Cli::try_parse_from(["omni", "host", "status", "--sessions"]).unwrap();

@@ -3339,6 +3339,10 @@ function AppShellImpl() {
   // its own, so this spinner would spin forever instead of resolving.
   const isNativeSubagentMirror =
     nativeCodingAgentForSubagentWrapper(sessionLabels[WRAPPER_LABEL_KEY]) !== undefined;
+  const localChatTurns = isFeatureEnabled(serverInfo, "local_chat_turns");
+  const backgroundChatActive =
+    localChatTurns &&
+    (sessionStatus === "running" || (sessionStatus !== "failed" && chatStatus === "streaming"));
   const terminalStartingUp =
     !isNativeSubagentMirror &&
     !terminalsAvailable &&
@@ -3354,8 +3358,8 @@ function AppShellImpl() {
           liveness.kind === "starting" ||
           liveness.kind === "unknown")) ||
       // A send in flight is this client (re)launching the runner now.
-      (chatStatus === "streaming" && liveness.kind !== "online") ||
-      freshOnlineGrace);
+      (!localChatTurns &&
+        ((chatStatus === "streaming" && liveness.kind !== "online") || freshOnlineGrace)));
   // A rail-opened shell (any open terminal key other than the agent's
   // own terminal) takes over the main view chrome-free:
   // ViewModeToggle hides the header Chat/Terminal switcher while this
@@ -3412,6 +3416,7 @@ function AppShellImpl() {
       setView,
       terminalsAvailable,
       terminalStartingUp,
+      backgroundChatActive,
     }),
     [
       isClaudeNative,
@@ -3423,6 +3428,7 @@ function AppShellImpl() {
       setView,
       terminalsAvailable,
       terminalStartingUp,
+      backgroundChatActive,
     ],
   );
 

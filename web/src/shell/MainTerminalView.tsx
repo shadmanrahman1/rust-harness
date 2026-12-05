@@ -174,11 +174,15 @@ export function MainTerminalView({
   // server-side PTY creation) must never read as stopped — the health poll
   // can report the runner down before the boot registers.
   const startingUp = terminalFirstCtx?.terminalStartingUp === true;
+  const backgroundChatActive = terminalFirstCtx?.backgroundChatActive === true;
   // Resource cleanup can beat the health poll when a session is stopped. An
   // empty, non-starting inventory is therefore resumable even before liveness
   // has caught up and explicitly reported the runner offline.
   const resumeAvailable =
-    onResume !== undefined && !startingUp && (runnerOffline || agentTerminal === null);
+    onResume !== undefined &&
+    !startingUp &&
+    !backgroundChatActive &&
+    (runnerOffline || agentTerminal === null);
   // Mirror the chat error pill's actionable cause on the stopped-terminal state.
   const failureCauseMessage =
     typeof lastTaskError?.message === "string" && lastTaskError.message.trim().length > 0
@@ -445,7 +449,22 @@ export function MainTerminalView({
     >
       <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
         {!showPanes ? (
-          showLoading ? (
+          backgroundChatActive && !startingUp ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+              <p role="status" className="font-medium text-foreground text-ui">
+                The agent is working in Chat.
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => terminalFirstCtx.setView("chat")}
+                componentId="diagnostics.main-terminal.open_chat"
+              >
+                Open chat
+              </Button>
+            </div>
+          ) : showLoading ? (
             // Passive startup state: same centered geometry as the stopped
             // state so the swap doesn't jump, and nothing actionable — the
             // terminal connects on its own. role=status announces the wait.

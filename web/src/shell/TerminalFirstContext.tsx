@@ -82,6 +82,8 @@ export interface TerminalFirstContextValue {
    * session. The view remains selectable in every state.
    */
   terminalStartingUp: boolean;
+  /** A local chat turn is running without an agent terminal to attach. */
+  backgroundChatActive?: boolean;
 }
 
 const TerminalFirstContext = createContext<TerminalFirstContextValue | null>(null);

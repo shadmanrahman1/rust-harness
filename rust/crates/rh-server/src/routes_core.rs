@@ -214,6 +214,7 @@ pub(crate) async fn compute_session_liveness(
         true
     } else {
         supervisor_handle.is_some()
+            || state.live_runner.is_running(&norm).await
             || conv
                 .as_ref()
                 .and_then(|c| c.runner_id.as_ref())
@@ -293,6 +294,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
         "smart_routing_sources": { "external": false, "oss": false },
         "features": {
             "automations_v2": state.config.scheduler_enabled,
+            "local_chat_turns": true,
             "codex_plan_at_launch": true,
             "grid_sessions_display_ui": true,
             "project_kanban": true,

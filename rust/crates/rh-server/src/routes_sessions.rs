@@ -108,7 +108,7 @@ pub fn session_routes() -> Router<Arc<AppState>> {
         )
 }
 
-async fn session_to_response(
+pub(crate) async fn session_to_response(
     state: &Arc<AppState>,
     conv: &Conversation,
     include_items: bool,
@@ -422,12 +422,41 @@ async fn create_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let parent_conv = parent_id
+        .as_deref()
+        .and_then(|pid| state.conversations().get_conversation(pid).ok().flatten());
     let agent_id = match agent_id {
         Some(aid) => Some(aid),
-        None => parent_id
-            .as_deref()
-            .and_then(|pid| state.conversations().get_conversation(pid).ok().flatten())
-            .and_then(|parent| parent.agent_id),
+        None => parent_conv
+            .as_ref()
+            .and_then(|parent| parent.agent_id.clone()),
+    };
+    let workspace = body
+        .get("workspace")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            parent_conv
+                .as_ref()
+                .and_then(|parent| parent.workspace.clone())
+        });
+    let host_id = match body
+        .get("host_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hid) => Some(hid.to_string()),
+        None if workspace.is_some() => match parent_conv
+            .as_ref()
+            .and_then(|parent| parent.host_id.clone())
+        {
+            Some(hid) => Some(hid),
+            None => Some(state.host_daemon.read().await.identity().host_id.clone()),
+        },
+        None => None,
     };
     let kind = if parent_id.is_some() {
         Some("sub_agent".to_string())
@@ -452,14 +481,8 @@ async fn create_session(
                 .get("runner_id")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
-            host_id: body
-                .get("host_id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
-            workspace: body
-                .get("workspace")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
+            host_id,
+            workspace,
             git_branch,
             terminal_launch_args,
             project_id: body
@@ -532,6 +555,25 @@ async fn create_session(
         && initial_input.is_object()
     {
         let _ = ingest_single_event(&state, &conv, initial_input).await?;
+    }
+
+    if let Some(ref parent) = conv.parent_conversation_id {
+        state
+            .publish_sse(
+                parent,
+                SseFrame {
+                    event_name: Some("session.created".to_string()),
+                    payload: json!({
+                        "type": "session.created",
+                        "conversation_id": parent,
+                        "child_session_id": conv.id,
+                        "agent_id": conv.agent_id,
+                        "parent_session_id": parent,
+                    }),
+                    terminal: false,
+                },
+            )
+            .await;
     }
 
     state.broadcast_session_update(json!({

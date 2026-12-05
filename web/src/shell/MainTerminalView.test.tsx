@@ -143,6 +143,7 @@ function viewTree({
   onResume,
   setView,
   terminalStartingUp = false,
+  backgroundChatActive = false,
   sandboxOffline = false,
   isLoading = false,
   isFetching = false,
@@ -159,6 +160,7 @@ function viewTree({
   onResume?: () => void | Promise<void>;
   setView?: (view: "chat" | "terminal") => void;
   terminalStartingUp?: boolean;
+  backgroundChatActive?: boolean;
   sandboxOffline?: boolean;
   isLoading?: boolean;
   isFetching?: boolean;
@@ -166,7 +168,9 @@ function viewTree({
 }) {
   useTerminalsMock.mockReturnValue({ terminals, isLoading, isFetching, error: null });
   return (
-    <TerminalFirstContextProvider value={makeCtx(isNativeWrapper, setView, { terminalStartingUp })}>
+    <TerminalFirstContextProvider
+      value={makeCtx(isNativeWrapper, setView, { terminalStartingUp, backgroundChatActive })}
+    >
       <MainTerminalView
         conversationId={conversationId}
         initialTerminalKey={initialTerminalKey}
@@ -194,6 +198,24 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+it("offers Chat instead of reconnecting while a local turn runs without a terminal", () => {
+  hostOnlineMock.mockReturnValue(true);
+  const setView = vi.fn();
+  const onResume = vi.fn();
+  renderView({
+    terminals: [],
+    runnerOnline: true,
+    backgroundChatActive: true,
+    setView,
+    onResume,
+  });
+  expect(screen.getByText("The agent is working in Chat.")).toBeInTheDocument();
+  expect(screen.queryByTestId("terminal-starting-up")).not.toBeInTheDocument();
+  expect(onResume).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Open chat" }));
+  expect(setView).toHaveBeenCalledWith("chat");
 });
 
 describe("MainTerminalView — the terminals it shows", () => {

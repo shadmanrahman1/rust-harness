@@ -426,6 +426,14 @@ pub enum SessionAction {
         title: Option<String>,
         #[arg(long = "workspace")]
         workspace: Option<PathBuf>,
+        #[arg(long = "parent-session-id")]
+        parent_session_id: Option<String>,
+        #[arg(long = "harness")]
+        harness: Option<String>,
+        #[arg(long = "model")]
+        model: Option<String>,
+        #[arg(long = "reasoning-effort")]
+        reasoning_effort: Option<String>,
     },
     List {
         #[arg(long = "limit", default_value_t = 20)]
