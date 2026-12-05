@@ -1,33 +1,58 @@
-<p align="center">
-  <img src="docs/images/rust-harness-hero.jpg" alt="Copper routing hub connected to three worker terminals" width="840">
-</p>
-
 <h1 align="center">Rust Harness</h1>
 
-<p align="center"><strong>A local command center for coding agents, built in Rust.</strong></p>
+<p align="center"><strong>Run, delegate to, and review coding agents from one local workspace.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/shadmanrahman1/rust-harness/releases/tag/v0.24.0-preview.1"><img src="https://img.shields.io/badge/release-v0.24.0--preview.1-C76B32" alt="Release v0.24.0-preview.1"></a>
-  <img src="https://img.shields.io/badge/build-from%20source-38404A" alt="Build from source">
+  <a href="https://github.com/shadmanrahman1/rust-harness/releases/tag/v0.24.0-preview.1"><img src="https://img.shields.io/badge/source%20preview-v0.24.0--preview.1-C76B32" alt="Source preview v0.24.0-preview.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-38404A" alt="Apache 2.0 license"></a>
 </p>
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
+  <a href="https://shadmanrahman1.github.io/rust-harness/">Interactive benchmarks</a> ·
   <a href="rust/MAP.md">Compatibility</a> ·
-  <a href="rust/V1_REPORT.md">Benchmarks</a> ·
   <a href="MIGRATION.md">Migration</a>
 </p>
 
-Rust Harness is an independent Rust implementation of the [Omnigent](https://github.com/omnigent-ai/omnigent) orchestration backend. Use one web interface to run coding agents, organize workspaces, and keep session history.
+<p align="center">
+  <a href="docs/rust-harness/workspace.png"><img src="docs/rust-harness/workspace.png" alt="Rust Harness workspace with a session sidebar, a new-task composer, and Antigravity selected" width="960"></a>
+</p>
 
-## What you can try
+Rust Harness is an independent Rust implementation of the [Omnigent](https://github.com/omnigent-ai/omnigent) orchestration backend. It serves the upstream web UI, runs coding agents through their existing CLIs, and keeps session history in local SQLite.
 
-| Workflow | What Rust Harness does |
-| --- | --- |
-| **Run agents locally** | Serves the web UI, streams agent responses, and stores sessions in SQLite. Vendor CLIs keep their existing sign-ins. |
-| **Delegate work** | A Codex supervisor delegated real changes to Antigravity and OpenCode in an isolated verification run. |
-| **Resume existing work** | Open and continue sessions on an isolated copy before switching an installation. See the [migration guide](MIGRATION.md). |
+## Rust vs. Python in the WSL2 benchmark
+
+| Cold start to health | Peak process RSS | P95 API latency | API throughput |
+| :---: | :---: | :---: | :---: |
+| **130.44× speedup** | **92.1% lower** | **4.24× speedup** | **5.08× higher** |
+| 10,190.95 → 78.13 ms | 202.19 → 15.96 MB | 8.880 → 2.096 ms | 213.44 → 1,083.21 req/s |
+
+Measured on the same WSL2 machine with a seeded database and the same loopback API workload. Compared pinned Python Omnigent v0.24.0 with a Rust preview candidate. The results describe local server startup, memory, and HTTP handling. Agent response speed depends on the selected CLI and model.
+
+**[Open the interactive benchmark explorer ↗](https://shadmanrahman1.github.io/rust-harness/)** · [Methodology and samples](docs/rust-harness/MEASUREMENTS.md)
+
+## Explore the workspace
+
+<details open>
+<summary><strong>One parent session, several coding agents</strong></summary>
+
+Keep tasks and child sessions together. In an isolated live check, Codex delegated implementation to Antigravity and fixtures to OpenCode, reviewed their combined patch, and passed an independent **5/5** acceptance suite.
+
+</details>
+
+<details>
+<summary><strong>Open a child without losing the parent</strong></summary>
+
+Use the Agents panel to see child status and results. The Workspace panel preference lets you open a child's chat alongside the parent. Files and terminal views stay accessible from the same workspace.
+
+</details>
+
+<details>
+<summary><strong>Carry forward existing sessions</strong></summary>
+
+The [migration guide](MIGRATION.md) covers making a private backup, rehearsing a restore, and checking existing sessions before cutover. Vendor CLIs manage their own authentication.
+
+</details>
 
 **Preview scope.** The single-user workflow has been exercised on Windows through WSL2. The Rust workspace also builds and has been tested on native Windows. The [compatibility matrix](rust/MAP.md) tracks the remaining upstream feature gaps.
 
