@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use rh_core::{AgentSpec, RhConfig};
@@ -18,7 +17,7 @@ use rh_pty::TerminalRegistry;
 use rh_runner::{HostDaemon, HostIdentity, McpManager, RunnerSupervisor, SessionOrchestrator};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
 
 use crate::config::ServerConfig;
 use crate::error::ServerResult;
@@ -155,7 +154,7 @@ pub struct AppState {
     pub session_read_states: RwLock<HashMap<String, i64>>,
     pub session_sharing: RwLock<HashMap<String, Vec<JsonValue>>>,
     pub cached_harnesses: RwLock<Option<JsonValue>>,
-    pub harnesses_warming: AtomicBool,
+    harnesses_warming: Mutex<()>,
     pub live_runner: Arc<crate::live_runner::LiveRunnerManager>,
     pub bound_addr: RwLock<Option<String>>,
 }
@@ -226,29 +225,27 @@ impl AppState {
             session_read_states: RwLock::new(HashMap::new()),
             session_sharing: RwLock::new(HashMap::new()),
             cached_harnesses: RwLock::new(None),
-            harnesses_warming: AtomicBool::new(false),
+            harnesses_warming: Mutex::new(()),
             live_runner: Arc::new(crate::live_runner::LiveRunnerManager::new()),
             bound_addr: RwLock::new(None),
         };
 
         state.seed_local_host_row();
+        state.seed_builtin_agents();
         let _ = state.metadata().reconcile_interrupted_live_sessions();
         Ok(state)
     }
 
-    /// Return cached harness readiness immediately (spawning background warmup once if cold).
+    /// Return cached harness readiness or wait for the initial local discovery.
     pub async fn cached_or_trigger_harnesses(self: &Arc<Self>) -> JsonValue {
         if let Some(cached) = self.cached_harnesses.read().await.clone() {
             return cached;
         }
-        if !self.harnesses_warming.swap(true, Ordering::AcqRel) {
-            let this = Arc::clone(self);
-            tokio::spawn(async move {
-                let _ = this.refresh_harnesses().await;
-                this.harnesses_warming.store(false, Ordering::Release);
-            });
+        let _warmup = self.harnesses_warming.lock().await;
+        if let Some(cached) = self.cached_harnesses.read().await.clone() {
+            return cached;
         }
-        json!([])
+        self.refresh_harnesses().await
     }
 
     /// Recompute harness readiness off the async worker pool and update cache.
@@ -304,6 +301,79 @@ impl AppState {
                     Ok(())
                 });
             }
+        }
+    }
+
+    fn seed_builtin_agents(&self) {
+        let allowlist: Option<std::collections::HashSet<String>> =
+            std::env::var("OMNIGENT_SEEDED_AGENTS").ok().map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            });
+
+        let mut specs: Vec<(String, String, String)> = Vec::new();
+        for entry in self.harness_registry.list_all() {
+            if let Some(ref native) = entry.native_metadata {
+                specs.push((
+                    native.agent_name.clone(),
+                    entry.id.clone(),
+                    format!("Built-in {} coding agent", native.display_name),
+                ));
+            }
+        }
+        for (name, harness, desc) in [
+            ("copilot", "copilot", "Built-in GitHub Copilot agent"),
+            ("grok", "grok", "Built-in Grok Build ACP agent"),
+            ("jcode", "jcode", "Built-in Jcode ACP agent"),
+        ] {
+            if !specs.iter().any(|(n, _, _)| n == name) {
+                specs.push((name.to_string(), harness.to_string(), desc.to_string()));
+            }
+        }
+
+        let builtin_root = self.artifact_dir.join(".builtin_agents");
+        let existing_names: std::collections::HashSet<String> = self
+            .agents()
+            .list(1000, None, None, rh_db::SortOrder::Asc)
+            .map(|page| page.data.into_iter().map(|a| a.name).collect())
+            .unwrap_or_default();
+
+        for (name, harness, description) in specs {
+            if let Some(ref allowed) = allowlist
+                && !allowed.contains(&name)
+            {
+                continue;
+            }
+            if existing_names.contains(&name) {
+                continue;
+            }
+            let dir = builtin_root.join(&name);
+            let cfg_path = dir.join("config.yaml");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let yaml = format!(
+                    "spec_version: 1
+name: {name}
+description: {description}
+executor:
+  type: omnigent
+  config:
+    harness: {harness}
+"
+                );
+                let _ = std::fs::write(&cfg_path, yaml);
+            }
+            let agent_id = builtin_agent_id(&name);
+            let _ = self.agents().create(rh_db::CreateAgentParams {
+                agent_id,
+                name,
+                bundle_location: dir.to_string_lossy().into_owned(),
+                description: Some(description),
+                kind: Some("server".to_string()),
+                created_by: None,
+            });
         }
     }
 
@@ -364,4 +434,16 @@ impl AppState {
     pub fn broadcast_session_update(&self, payload: JsonValue) {
         let _ = self.updates_tx.send(payload);
     }
+}
+
+/// Deterministic 32-char lowercase hex ID for a built-in server agent, matching
+/// upstream `omnigent.db.utils.builtin_agent_id(name)`.
+pub(crate) fn builtin_agent_id(name: &str) -> String {
+    let digest = rh_db::sha256(format!("builtin:{name}").as_bytes());
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }

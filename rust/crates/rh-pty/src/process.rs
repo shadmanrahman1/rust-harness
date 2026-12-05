@@ -640,6 +640,11 @@ mod unix_impl {
         if !options.env.is_empty() {
             cmd.envs(&options.env);
         }
+        if let Some(cwd) = &options.cwd
+            && !options.env.contains_key("PWD")
+        {
+            cmd.env("PWD", cwd);
+        }
         if piped {
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1182,6 +1187,11 @@ mod windows_impl {
         }
         if !options.env.is_empty() {
             cmd.envs(&options.env);
+        }
+        if let Some(cwd) = &options.cwd
+            && !options.env.contains_key("PWD")
+        {
+            cmd.env("PWD", cwd);
         }
         let mut flags = CREATE_NEW_PROCESS_GROUP;
         if options.create_no_window {

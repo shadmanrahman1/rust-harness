@@ -123,6 +123,7 @@ pub struct PtySessionConfig {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    pub env_unset: Vec<String>,
     pub cols: u16,
     pub rows: u16,
     pub scrollback_bytes: usize,
@@ -138,6 +139,7 @@ impl Default for PtySessionConfig {
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            env_unset: Vec::new(),
             cols: 80,
             rows: 24,
             scrollback_bytes: DEFAULT_SCROLLBACK_BYTES,
@@ -298,6 +300,9 @@ impl TerminalSession {
         cmd.args(&config.args);
         if let Some(cwd) = &config.cwd {
             cmd.cwd(cwd);
+        }
+        for key in &config.env_unset {
+            cmd.env_remove(key);
         }
         if !config.env.contains_key("TERM") {
             cmd.env("TERM", "xterm-256color");

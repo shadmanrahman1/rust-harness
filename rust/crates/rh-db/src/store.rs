@@ -1648,6 +1648,48 @@ impl ConversationStore {
         })
     }
 
+    /// Read the newest message items for each conversation with one prepared query.
+    pub fn latest_messages_for_conversations(
+        &self,
+        conversation_ids: &[&str],
+        limit: usize,
+    ) -> Result<HashMap<String, Vec<ConversationItem>>> {
+        let message_type = encode_item_type("message")?;
+        self.db
+            .with_read_tx("latest_messages_for_conversations", |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, conversation_id, response_id, created_at,
+                        status, position, type, data, created_by
+                 FROM conversation_items
+                 WHERE workspace_id = ?1 AND conversation_id IN (?2, ?3, ?4)
+                   AND type = ?5 AND response_id != ?6
+                 ORDER BY position DESC LIMIT ?7",
+                )?;
+                let mut messages = HashMap::with_capacity(conversation_ids.len());
+                for id in conversation_ids {
+                    let hex = normalize_uuid(id);
+                    let bytes = uuid_to_bytes(&hex)?;
+                    let prefixed = format!("conv_{hex}");
+                    let items = stmt
+                        .query_map(
+                            params![
+                                self.workspace_id,
+                                bytes.as_slice(),
+                                prefixed,
+                                hex,
+                                message_type,
+                                PENDING_INPUT_RESPONSE_ID,
+                                limit
+                            ],
+                            row_to_conversation_item,
+                        )?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    messages.insert((*id).to_owned(), items);
+                }
+                Ok(messages)
+            })
+    }
+
     /// Resolve the conversation ID owning a given `response_id`.
     pub fn get_conversation_id_by_response_id(&self, response_id: &str) -> Result<Option<String>> {
         let ws = self.workspace_id;

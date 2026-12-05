@@ -18,14 +18,18 @@ use rh_harnesses::acp::{AcpAdapter, AcpAgentConfig, split_command_tokens};
 use rh_harnesses::native::{
     NativeCliKind, NativeLaunchOptions, NativeStreamParser, build_native_launch,
 };
+use rh_harnesses::sdk_bridge::{SdkAdapter, SdkBridgeConfig, SdkHarnessKind, SdkWireProtocol};
 use rh_harnesses::{HarnessAdapter, HarnessEvent, HarnessLaunchRequest, HarnessTurnReceipt};
 use rh_policy::PolicyEngine;
-use rh_pty::{ProcessTreeGuard, terminate_tree};
+use rh_pty::{ProcessTreeGuard, PtySessionConfig, TerminalKey, terminate_tree};
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::routes_core::item_to_json;
+use crate::routes_resources::session_workspace_path;
+use crate::routes_sessions::publish_child_session_update;
 use crate::state::{AppState, PendingInputEntry, SseFrame};
+use crate::{ServerError, ServerResult};
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
 const CANCEL_GRACE_SECS: u64 = 2;
@@ -685,7 +689,7 @@ fn active_profile_for_session(
     Some(b.primary.clone())
 }
 
-fn resolve_effective_harness(
+pub(crate) fn resolve_effective_harness(
     conv: &rh_db::Conversation,
     bundle: Option<&LoadedAgentBundle>,
 ) -> Option<String> {
@@ -695,10 +699,141 @@ fn resolve_effective_harness(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
+            let wrapper = conv.labels.get("omnigent.wrapper")?;
+            let canonical = wrapper
+                .strip_suffix("-subagent")
+                .unwrap_or(wrapper)
+                .strip_suffix("-ui")?;
+            NativeCliKind::from_harness_id(canonical).map(|kind| kind.as_harness_id().to_owned())
+        })
+        .or_else(|| {
             active_profile_for_session(conv, bundle)
                 .and_then(|p| p.harness)
                 .filter(|s| !s.trim().is_empty())
         })
+}
+
+pub(crate) async fn recover_native_terminal(
+    state: &Arc<AppState>,
+    conv: &rh_db::Conversation,
+) -> ServerResult<JsonValue> {
+    let bundle = resolve_session_bundle(state, conv);
+    let profile = active_profile_for_session(conv, bundle.as_ref());
+    let harness = resolve_effective_harness(conv, bundle.as_ref()).ok_or_else(|| {
+        ServerError::bad_request("no interactive harness is configured for this session")
+    })?;
+    let kind = NativeCliKind::from_harness_id(&harness).ok_or_else(|| {
+        ServerError::bad_request("this harness has no local interactive terminal")
+    })?;
+    let terminal_name = kind.as_harness_id().trim_end_matches("-native");
+    let key = TerminalKey::new(&conv.id, terminal_name, "main");
+    if state
+        .terminals
+        .get(&key)
+        .is_some_and(|terminal| terminal.is_alive())
+    {
+        return Ok(json!({ "queued": false, "recovered": true, "recovery": "already_connected" }));
+    }
+    if state.live_runner.is_running(&conv.id).await {
+        return Err(ServerError::conflict(
+            "a turn is already running for this session",
+        ));
+    }
+
+    let mut req = HarnessLaunchRequest::new(&harness, "");
+    req.session_id.clone_from(&conv.id);
+    req.headless = false;
+    req.stream = false;
+    req.cwd = session_workspace_path(state, conv)?;
+    if req
+        .cwd
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute() || !path.is_dir())
+    {
+        return Err(ServerError::bad_request(
+            "the saved workspace directory is unavailable on this host",
+        ));
+    }
+    req.resume_id = conv
+        .external_session_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            conv.labels
+                .get("omnigent.codex_native.subagent_thread_id")
+                .cloned()
+        });
+    if let Some(model) = conv
+        .model_override
+        .as_deref()
+        .or_else(|| profile.as_ref().and_then(|p| p.model.as_deref()))
+        .filter(|model| !model.trim().is_empty())
+    {
+        req.model_pin = Some(
+            ModelPin::new(model, Some(&harness), None)
+                .map_err(|error| ServerError::bad_request(error.message))?,
+        );
+    }
+    if let Some(effort) = conv
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| profile.as_ref().and_then(|p| p.reasoning_effort.as_deref()))
+        .filter(|effort| !effort.trim().is_empty())
+    {
+        req.effort_pin = Some(
+            EffortPin::new(effort, Some(&harness))
+                .map_err(|error| ServerError::bad_request(error.message))?,
+        );
+    }
+    req.permission_mode = conv
+        .labels
+        .get("permission_mode")
+        .cloned()
+        .or_else(|| profile.as_ref().and_then(|p| p.permission_mode.clone()));
+
+    let mut opts = NativeLaunchOptions::from_request(kind, &req);
+    opts.bridge_dir = req
+        .resume_id
+        .as_deref()
+        .and_then(|id| find_legacy_bridge_dir(state, kind, id));
+    configure_codex_delegation(state, conv, profile.as_ref(), &mut opts).await;
+    opts.executable_override = state
+        .live_runner
+        .resolve_override(&harness)
+        .or_else(|| resolve_harness_executable(kind.default_binary(), &harness));
+    let mut command =
+        build_native_launch(&opts).map_err(|error| ServerError::bad_request(error.to_string()))?;
+    if kind == NativeCliKind::OpenCode {
+        // The existing adapter's server form serves the headless bridge; the PTY needs its TUI.
+        command.argv.clear();
+        if let Some(id) = req.resume_id {
+            command.argv.extend(["--session".to_owned(), id]);
+        }
+        if let Some(pin) = req.model_pin {
+            command
+                .argv
+                .extend(["--model".to_owned(), pin.requested_model]);
+        }
+    }
+    ensure_local_bin_in_path(&mut command.env);
+    let config = PtySessionConfig {
+        program: command.executable,
+        args: command.argv,
+        cwd: command.cwd,
+        env: command.env,
+        env_unset: command.env_unset,
+        ..Default::default()
+    };
+    let registry = state.terminals.clone();
+    let started = tokio::task::spawn_blocking(move || registry.launch(key, config))
+        .await
+        .map_err(|error| ServerError::conflict(format!("terminal launch failed: {error}")))??;
+    if !started.is_alive() {
+        return Err(ServerError::conflict(
+            "the harness exited before its terminal was ready",
+        ));
+    }
+    Ok(json!({ "queued": false, "recovered": true, "recovery": "native_terminal_ready" }))
 }
 
 async fn run_single_turn(
@@ -747,11 +882,9 @@ async fn run_single_turn(
     req.headless = true;
     req.stream = true;
     req.permission_mode = permission_mode.clone();
-    if let Some(ref ws) = conv.workspace
-        && !ws.trim().is_empty()
-    {
-        let ws_path = PathBuf::from(ws);
-        if !ws_path.is_dir() {
+    match session_workspace_path(state, &conv) {
+        Ok(Some(ws_path)) if ws_path.is_dir() => req.cwd = Some(ws_path),
+        Ok(Some(ws_path)) => {
             persist_turn_error(
                 state,
                 session_id,
@@ -764,7 +897,11 @@ async fn run_single_turn(
             .await;
             return false;
         }
-        req.cwd = Some(ws_path);
+        Ok(None) => {}
+        Err(error) => {
+            persist_turn_error(state, session_id, &response_id, &error.to_string()).await;
+            return false;
+        }
     }
     if let Some(ref inst) = profile.as_ref().and_then(|p| p.instructions.clone())
         && meta
@@ -838,6 +975,20 @@ async fn run_single_turn(
         .await;
     }
 
+    if let Some(sdk_kind) = SdkHarnessKind::from_harness_id(&harness) {
+        return execute_sdk_turn(
+            state,
+            session_id,
+            &response_id,
+            &harness,
+            sdk_kind,
+            &req,
+            cancel_rx,
+            turn_timeout,
+        )
+        .await;
+    }
+
     persist_turn_error(
         state,
         session_id,
@@ -846,6 +997,61 @@ async fn run_single_turn(
     )
     .await;
     false
+}
+
+async fn configure_codex_delegation(
+    state: &AppState,
+    conv: &rh_db::Conversation,
+    profile: Option<&ParsedAgentProfile>,
+    opts: &mut NativeLaunchOptions,
+) {
+    let spawn_enabled = profile.is_some_and(|p| p.spawn || !p.tools_agents.is_empty())
+        || conv.labels.get("spawn").is_some_and(|v| v == "true")
+        || env::var("RH_ENABLE_PARENT_MCP").ok().as_deref() == Some("1");
+    if opts.kind == NativeCliKind::Codex && spawn_enabled {
+        let mcp_bin = env::var("RH_MCP_BINARY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            });
+        if let Some(bin_path) = mcp_bin {
+            let server_url = resolve_local_server_url(state).await;
+            let mcp_args = vec![
+                "mcp-serve".to_string(),
+                "--server".to_string(),
+                server_url,
+                "--session-id".to_string(),
+                conv.id.clone(),
+            ];
+            let cmd_toml = serde_json::to_string(&bin_path).unwrap_or_default();
+            let args_toml = serde_json::to_string(&mcp_args).unwrap_or_default();
+            opts.extra_args.extend([
+                "-c".to_string(),
+                format!("mcp_servers.omnigent.command={cmd_toml}"),
+                "-c".to_string(),
+                format!("mcp_servers.omnigent.args={args_toml}"),
+            ]);
+            for tool_name in [
+                "sys_agent_list",
+                "sys_session_create",
+                "sys_session_send",
+                "sys_read_inbox",
+                "sys_session_list",
+                "sys_session_get_info",
+                "sys_session_get_history",
+                "sys_session_close",
+                "sys_list_models",
+            ] {
+                opts.extra_args.extend([
+                    "-c".to_string(),
+                    format!("mcp_servers.omnigent.tools.{tool_name}.approval_mode=\"approve\""),
+                ]);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -881,53 +1087,7 @@ async fn execute_native_turn(
         opts.bridge_dir = find_legacy_bridge_dir(state, kind, ext_id);
     }
 
-    let spawn_enabled = profile.is_some_and(|p| p.spawn || !p.tools_agents.is_empty())
-        || conv.labels.get("spawn").is_some_and(|v| v == "true")
-        || env::var("RH_ENABLE_PARENT_MCP").ok().as_deref() == Some("1");
-    if kind == NativeCliKind::Codex && spawn_enabled {
-        let mcp_bin = env::var("RH_MCP_BINARY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                env::current_exe()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            });
-        if let Some(bin_path) = mcp_bin {
-            let server_url = resolve_local_server_url(state).await;
-            let mcp_args = vec![
-                "mcp-serve".to_string(),
-                "--server".to_string(),
-                server_url,
-                "--session-id".to_string(),
-                session_id.to_string(),
-            ];
-            let cmd_toml = serde_json::to_string(&bin_path).unwrap_or_default();
-            let args_toml = serde_json::to_string(&mcp_args).unwrap_or_default();
-            opts.extra_args.extend([
-                "-c".to_string(),
-                format!("mcp_servers.omnigent.command={cmd_toml}"),
-                "-c".to_string(),
-                format!("mcp_servers.omnigent.args={args_toml}"),
-            ]);
-            for tool_name in [
-                "sys_agent_list",
-                "sys_session_create",
-                "sys_session_send",
-                "sys_read_inbox",
-                "sys_session_list",
-                "sys_session_get_info",
-                "sys_session_get_history",
-                "sys_session_close",
-                "sys_list_models",
-            ] {
-                opts.extra_args.extend([
-                    "-c".to_string(),
-                    format!("mcp_servers.omnigent.tools.{tool_name}.approval_mode=\"approve\""),
-                ]);
-            }
-        }
-    }
+    configure_codex_delegation(state, conv, profile, &mut opts).await;
 
     opts.executable_override = state
         .live_runner
@@ -994,6 +1154,7 @@ async fn execute_native_turn(
 
     let mut cancelled = false;
     let mut timed_out = false;
+    let mut finished_on_stream = false;
     let mut persisted_ext_id = false;
     let mut persisted_reported_model = false;
     let mut streamed_errors: Vec<String> = Vec::new();
@@ -1041,12 +1202,59 @@ async fn execute_native_turn(
                     )
                     .await;
                 }
+                if parser.turn_finished {
+                    // Allow a brief grace window (bounded by the overall turn deadline)
+                    // for any trailing stdout lines before terminating helper processes
+                    // that inherited stdout.
+                    let grace = tokio::time::sleep(Duration::from_millis(250));
+                    tokio::pin!(grace);
+                    loop {
+                        tokio::select! {
+                            _ = &mut deadline => {
+                                timed_out = true;
+                                break;
+                            }
+                            _ = &mut grace => {
+                                break;
+                            }
+                            maybe_extra = line_rx.recv() => {
+                                let Some(extra) = maybe_extra else {
+                                    break;
+                                };
+                                for ev in parser.feed_line(&extra) {
+                                    handle_stream_event(
+                                        state,
+                                        session_id,
+                                        response_id,
+                                        ev,
+                                        &mut streamed_errors,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    if !timed_out {
+                        finished_on_stream = true;
+                    }
+                    terminate_guard_blocking(tree_guard).await;
+                    break;
+                }
             }
         }
     }
 
-    let exit_code = reap_guard_blocking(tree_guard).await;
-    let stderr_text = err_rx.await.unwrap_or_default();
+    let raw_exit_code = reap_guard_blocking(tree_guard).await;
+    let exit_code = if finished_on_stream && streamed_errors.is_empty() {
+        0
+    } else {
+        raw_exit_code
+    };
+    let stderr_text = tokio::time::timeout(Duration::from_secs(2), err_rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
 
     if cancelled {
         let _ = state.metadata().set_live_status(session_id, "idle");
@@ -1077,7 +1285,7 @@ async fn execute_native_turn(
         return false;
     }
 
-    if exit_code != 0 || (!streamed_errors.is_empty() && receipt.response_text.trim().is_empty()) {
+    if exit_code != 0 || !streamed_errors.is_empty() {
         let detail = if !streamed_errors.is_empty() {
             streamed_errors.join("; ")
         } else if !stderr_text.trim().is_empty() {
@@ -1222,6 +1430,164 @@ async fn execute_acp_turn(
     } else if !errs.is_empty() {
         persist_turn_error(state, session_id, response_id, &errs.join("; ")).await;
         return false;
+    }
+    complete_turn_success(state, session_id, response_id).await;
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_sdk_turn(
+    state: &Arc<AppState>,
+    session_id: &str,
+    response_id: &str,
+    harness: &str,
+    sdk_kind: SdkHarnessKind,
+    req: &HarnessLaunchRequest,
+    cancel_rx: &mut watch::Receiver<bool>,
+    turn_timeout: Duration,
+) -> bool {
+    let mut cfg = SdkBridgeConfig::new(sdk_kind);
+    cfg.timeout_s = turn_timeout.as_secs().max(1);
+
+    let override_val = state.live_runner.resolve_override(harness);
+    let adapter = if let Some(ref ov) = override_val {
+        if ov.starts_with("http://") || ov.starts_with("https://") {
+            cfg.base_url = Some(ov.clone());
+            if matches!(
+                cfg.protocol,
+                SdkWireProtocol::SubprocessRpc | SdkWireProtocol::CopilotSdk
+            ) {
+                cfg.protocol = SdkWireProtocol::OpenAiChatCompletions;
+            }
+            match SdkAdapter::new_http(cfg) {
+                Ok(a) => a,
+                Err(err) => {
+                    persist_turn_error(state, session_id, response_id, &err.to_string()).await;
+                    return false;
+                }
+            }
+        } else {
+            cfg.protocol = SdkWireProtocol::SubprocessRpc;
+            cfg.subprocess_command = Some(ov.clone());
+            SdkAdapter::new_subprocess(cfg)
+        }
+    } else {
+        let user_cfg = load_user_config(state.config.config_home.as_deref());
+        let env_base = match cfg.protocol {
+            SdkWireProtocol::AnthropicMessages => env::var("ANTHROPIC_BASE_URL").ok(),
+            SdkWireProtocol::OpenAiResponses | SdkWireProtocol::OpenAiChatCompletions => {
+                env::var("OPENAI_BASE_URL").ok()
+            }
+            _ => None,
+        }
+        .or_else(|| env::var("RH_SDK_BASE_URL").ok())
+        .or_else(|| {
+            user_cfg
+                .get("sdk_bridges")
+                .and_then(|m| m.get(harness))
+                .and_then(|e| e.get("base_url"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+        });
+        let env_key = match cfg.protocol {
+            SdkWireProtocol::AnthropicMessages => env::var("ANTHROPIC_API_KEY").ok(),
+            SdkWireProtocol::OpenAiResponses | SdkWireProtocol::OpenAiChatCompletions => {
+                env::var("OPENAI_API_KEY").ok()
+            }
+            _ => None,
+        }
+        .or_else(|| env::var("RH_SDK_API_KEY").ok());
+        cfg.base_url = env_base;
+        cfg.api_key = env_key;
+        if matches!(
+            cfg.protocol,
+            SdkWireProtocol::SubprocessRpc | SdkWireProtocol::CopilotSdk
+        ) {
+            if cfg.base_url.is_some() {
+                cfg.protocol = SdkWireProtocol::OpenAiChatCompletions;
+                match SdkAdapter::new_http(cfg) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        persist_turn_error(state, session_id, response_id, &err.to_string()).await;
+                        return false;
+                    }
+                }
+            } else {
+                cfg.subprocess_command = resolve_harness_executable(harness, harness);
+                SdkAdapter::new_subprocess(cfg)
+            }
+        } else {
+            match SdkAdapter::new_http(cfg) {
+                Ok(a) => a,
+                Err(err) => {
+                    persist_turn_error(state, session_id, response_id, &err.to_string()).await;
+                    return false;
+                }
+            }
+        }
+    };
+
+    let turn_fut = adapter.run_turn(req);
+    tokio::pin!(turn_fut);
+    let sleep = tokio::time::sleep(turn_timeout);
+    tokio::pin!(sleep);
+
+    let result = tokio::select! {
+        res = &mut turn_fut => Some(Ok(res)),
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() {
+                let _ = adapter.cancel(&req.session_id).await;
+                None
+            } else {
+                Some(Ok(turn_fut.await))
+            }
+        }
+        _ = &mut sleep => {
+            let _ = adapter.cancel(&req.session_id).await;
+            Some(Err("SDK turn timed out".to_string()))
+        }
+    };
+
+    let Some(outer) = result else {
+        let _ = state.metadata().set_live_status(session_id, "idle");
+        return true;
+    };
+
+    let receipt = match outer {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            persist_turn_error(state, session_id, response_id, &err.to_string()).await;
+            return false;
+        }
+        Err(timeout_msg) => {
+            persist_turn_error(state, session_id, response_id, &timeout_msg).await;
+            return false;
+        }
+    };
+
+    if let Some(ref ext) = receipt.external_session_id {
+        let _ = state.metadata().set_external_session_id(session_id, ext);
+    }
+    if let Some(ref rm) = receipt.reported_model {
+        let _ = state.conversations().update_conversation(
+            session_id,
+            UpdateConversationParams {
+                reported_model: Some(rm.clone()),
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut errs = Vec::new();
+    for ev in receipt.events {
+        handle_stream_event(state, session_id, response_id, ev, &mut errs).await;
+    }
+    if !errs.is_empty() {
+        persist_turn_error(state, session_id, response_id, &errs.join("; ")).await;
+        return false;
+    }
+    if !receipt.response_text.trim().is_empty() {
+        persist_assistant_message(state, session_id, response_id, &receipt.response_text).await;
     }
     complete_turn_success(state, session_id, response_id).await;
     false
@@ -1478,6 +1844,7 @@ async fn emit_session_status(
             },
         )
         .await;
+    publish_child_session_update(state, session_id, Some(status)).await;
 }
 
 async fn terminate_guard_blocking(tree_guard: &Arc<StdMutex<Option<ProcessTreeGuard>>>) {

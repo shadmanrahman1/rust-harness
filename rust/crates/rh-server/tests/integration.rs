@@ -56,6 +56,528 @@ async fn json_req(
 }
 
 #[tokio::test]
+async fn host_picker_and_refresh_share_harness_readiness() {
+    let (cfg, _) = temp_config("host-readiness");
+    let app = build_router(Arc::new(AppState::from_config(cfg).unwrap()));
+
+    let (status, hosts) = json_req(&app, "GET", "/v1/hosts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let initial = &hosts["hosts"][0]["configured_harnesses"];
+    assert!(
+        initial["antigravity-native"].is_boolean() || initial["antigravity-native"].is_string()
+    );
+    let id = hosts["hosts"][0]["host_id"].as_str().unwrap();
+    let path = format!("/v1/hosts/{id}");
+    let (status, refresh) =
+        json_req(&app, "POST", &format!("{path}/harnesses/refresh"), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for id in ["antigravity-native", "opencode-native", "codex-native"] {
+        let entry = refresh["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["harness"] == id)
+            .unwrap();
+        let value = &refresh["configured_harnesses"][id];
+        assert_eq!(value == true, entry["available"] == true);
+        assert!(!value.is_null());
+    }
+
+    let (status, host) = json_req(&app, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        host["configured_harnesses"],
+        refresh["configured_harnesses"]
+    );
+    let (_, hosts) = json_req(&app, "GET", "/v1/hosts", None).await;
+    assert_eq!(
+        hosts["hosts"][0]["configured_harnesses"],
+        refresh["configured_harnesses"]
+    );
+}
+
+#[tokio::test]
+async fn child_sessions_report_progress_completion_and_visible_previews() {
+    let (cfg, _) = temp_config("child-sessions");
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    let app = build_router(state.clone());
+    let (status, parent) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({"title": "Parent"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let parent_id = parent["id"].as_str().unwrap();
+    let mut parent_updates = state.get_or_create_stream(parent_id).await.subscribe();
+    let (status, child) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "parent_conversation_id": parent_id, "title": "ui:worker:Check results",
+            "labels": {
+                "omnigent.last_task_error_code": "",
+                "omnigent.last_task_error_message": "",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let child_id = child["id"].as_str().unwrap();
+    assert_eq!(parent.get("parent_session_id"), Some(&JsonValue::Null));
+    assert_eq!(child["parent_session_id"], parent_id);
+    let slim_url = format!(
+        "/v1/sessions/{child_id}?include_items=false&include_liveness=false&include_usage=false"
+    );
+    let (status, slim) = json_req(&app, "GET", &slim_url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(slim["parent_session_id"], parent_id);
+    assert_eq!(slim["parent_conversation_id"], parent_id);
+
+    let list_url = format!("/v1/sessions/{parent_id}/child_sessions");
+    let events_url = format!("/v1/sessions/{child_id}/events");
+
+    let (_, initial) = json_req(&app, "GET", &list_url, None).await;
+    assert_eq!(initial["data"][0]["current_task_status"], JsonValue::Null);
+    assert_eq!(initial["data"][0]["busy"], false);
+
+    let (status, _) = json_req(
+        &app,
+        "POST",
+        &events_url,
+        Some(json!({
+            "type": "external_session_status", "data": {"status": "running"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, running) = json_req(&app, "GET", &list_url, None).await;
+    assert_eq!(running["data"][0]["current_task_status"], "in_progress");
+    assert_eq!(running["data"][0]["busy"], true);
+    let mut child_events = Vec::new();
+    while let Ok(frame) = parent_updates.try_recv() {
+        if frame.event_name.as_deref() == Some("session.child_session.updated") {
+            child_events.push(frame.payload);
+        }
+    }
+    assert_eq!(child_events.len(), 1);
+    assert_eq!(child_events[0]["conversation_id"], parent_id);
+    assert_eq!(child_events[0]["child_session_id"], child_id);
+    assert_eq!(
+        child_events[0]["child"]["current_task_status"],
+        "in_progress"
+    );
+
+    let (status, elicitation) = json_req(
+        &app,
+        "POST",
+        &events_url,
+        Some(json!({
+            "type": "mcp_elicitation", "data": {"message": "Approve review?"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, waiting) = json_req(&app, "GET", &list_url, None).await;
+    assert_eq!(waiting["data"][0]["pending_elicitations_count"], 1);
+    let resolve_url = format!(
+        "/v1/sessions/{child_id}/elicitations/{}/resolve",
+        elicitation["elicitation_id"].as_str().unwrap()
+    );
+    let (status, _) = json_req(
+        &app,
+        "POST",
+        &resolve_url,
+        Some(json!({"action": "accept"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    for (text, meta) in [
+        ("  Review\n completed  ", false),
+        ("Hidden meta message", true),
+    ] {
+        let (status, _) = json_req(
+            &app,
+            "POST",
+            &events_url,
+            Some(json!({
+                "type": "external_conversation_item",
+                "data": {"type": "message", "role": "assistant",
+                         "is_meta": meta, "content": [{"type": "output_text", "text": text}]},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let (status, _) = json_req(
+        &app,
+        "POST",
+        &events_url,
+        Some(json!({
+            "type": "external_session_status", "data": {"status": "idle"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, completed) = json_req(&app, "GET", &list_url, None).await;
+    let summary = &completed["data"][0];
+    assert_eq!(summary["id"], child_id);
+    assert_eq!(summary["parent_session_id"], parent_id);
+    assert_eq!(summary["tool"], "worker");
+    assert_eq!(summary["session_name"], "Check results");
+    assert_eq!(summary["current_task_status"], "completed");
+    assert_eq!(summary["busy"], false);
+    assert_eq!(summary["pending_elicitations_count"], 0);
+    assert_eq!(summary["last_task_error"], JsonValue::Null);
+    assert_eq!(summary["last_message_preview"], "Review completed");
+    let mut transitions = Vec::new();
+    while let Ok(frame) = parent_updates.try_recv() {
+        if frame.event_name.as_deref() == Some("session.child_session.updated") {
+            transitions.push(frame.payload["child"].clone());
+        }
+    }
+    assert_eq!(transitions.len(), 3);
+    assert_eq!(transitions[0]["pending_elicitations_count"], 1);
+    assert_eq!(transitions[1]["pending_elicitations_count"], 0);
+    assert_eq!(transitions[2]["current_task_status"], "completed");
+    assert_eq!(transitions[2]["last_message_preview"], "Review completed");
+
+    let (_, second_child) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "parent_conversation_id": parent_id,
+            "labels": {
+                "omnigent.last_task_error_code": "runner_disconnected",
+                "omnigent.last_task_error_message": "Runner connection ended",
+            },
+        })),
+    )
+    .await;
+    let (status, page) = json_req(&app, "GET", &format!("{list_url}?limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["has_more"], true);
+    let after = page["last_id"].as_str().unwrap();
+    let (_, final_page) = json_req(
+        &app,
+        "GET",
+        &format!("{list_url}?limit=1&after={after}"),
+        None,
+    )
+    .await;
+    assert_eq!(final_page["has_more"], false);
+    let rows = [&page["data"][0], &final_page["data"][0]];
+    let failed = rows
+        .into_iter()
+        .find(|row| row["id"] == second_child["id"])
+        .unwrap();
+    assert_eq!(failed["current_task_status"], "failed");
+    assert_eq!(failed["last_task_error"]["code"], "runner_disconnected");
+}
+
+#[tokio::test]
+async fn workspace_browser_resolves_parent_and_legacy_child_directories() {
+    let (mut cfg, dir) = temp_config("workspace-browser");
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(workspace.join("nested")).unwrap();
+    std::fs::write(workspace.join("nested/evidence.txt"), "synthetic evidence").unwrap();
+    let web_dir = dir.join("web");
+    std::fs::create_dir(&web_dir).unwrap();
+    std::fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><title>Test</title>",
+    )
+    .unwrap();
+    cfg.web_ui_dir = Some(web_dir);
+    let app = build_router(Arc::new(AppState::from_config(cfg).unwrap()));
+    let (_, parent) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "title": "Parent", "workspace": workspace
+        })),
+    )
+    .await;
+    let (_, child) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "title": "Child", "parent_conversation_id": parent["id"],
+        })),
+    )
+    .await;
+
+    for session in [&parent, &child] {
+        let id = session["id"].as_str().unwrap();
+        let prefix = format!("/v1/sessions/{id}/resources/environments/default");
+        let (status, environment) = json_req(&app, "GET", &prefix, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(environment["metadata"]["reachable"]["unconfined"], false);
+        let (status, files) = json_req(
+            &app,
+            "GET",
+            &format!("{prefix}/filesystem?limit=1000&order=asc"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(files["object"], "list");
+        assert_eq!(files["data"][0]["name"], "nested");
+        let (status, file) = json_req(
+            &app,
+            "GET",
+            &format!("{prefix}/filesystem/nested/evidence.txt"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(file["encoding"], "utf-8");
+        assert_eq!(file["content"], "synthetic evidence");
+        let (status, result) =
+            json_req(&app, "GET", &format!("{prefix}/search?q=evidence"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["data"][0]["path"], "nested/evidence.txt");
+    }
+
+    let child_id = child["id"].as_str().unwrap();
+    let files = format!("/v1/sessions/{child_id}/resources/environments/default/filesystem");
+    let (status, _) = json_req(&app, "GET", &format!("{files}?base=host"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = json_req(&app, "GET", &format!("{files}/nested/%2e%2e"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, api_error) = json_req(&app, "GET", "/v1/unimplemented-test", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(api_error["error"]["code"], "not_found");
+    assert_eq!(
+        json_req(&app, "GET", &format!("/c/{child_id}"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_session_resumes_existing_native_parent_and_child_terminals() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (cfg, dir) = temp_config("workspace-resume");
+    let workspace = dir.join("inherited-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let binary = dir.join("mock-agy");
+    std::fs::write(&binary, "#!/bin/sh\nprintf 'harness-terminal %s %s\\n' \"$PWD\" \"$*\"\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    state
+        .live_runner
+        .set_executable_override("antigravity-native", binary.to_string_lossy());
+    let app = build_router(state.clone());
+    let (_, parent) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "workspace": workspace,
+            "labels": { "omnigent.wrapper": "antigravity-native-ui" },
+        })),
+    )
+    .await;
+    let (_, child) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "parent_conversation_id": parent["id"],
+            "labels": { "omnigent.wrapper": "antigravity-native-ui" },
+        })),
+    )
+    .await;
+    for (slot, session) in [&parent, &child].into_iter().enumerate() {
+        let id = session["id"].as_str().unwrap();
+        let saved = format!("saved-conversation-{slot}");
+        state
+            .metadata()
+            .set_external_session_id(id, &saved)
+            .unwrap();
+        let endpoint = format!("/v1/sessions/{id}/events");
+        let retry = || Some(json!({"type": "retry_session", "data": {}}));
+        let (status, result) = json_req(&app, "POST", &endpoint, retry()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(result["recovery"], "native_terminal_ready");
+        let terminal = format!("/v1/sessions/{id}/resources/terminals");
+        let (_, list) = json_req(&app, "GET", &terminal, None).await;
+        assert_eq!(list["data"][0]["id"], "terminal_antigravity_main");
+        assert_eq!(list["data"][0]["metadata"]["running"], true);
+        let key = rh_pty::TerminalKey::new(id, "antigravity", "main");
+        let (scrollback, _, mut output) = state.terminals.attach(&key).unwrap();
+        let mut output_text = String::from_utf8_lossy(&scrollback).into_owned();
+        timeout(Duration::from_secs(3), async {
+            while !output_text.contains(&saved) {
+                output_text.push_str(&String::from_utf8_lossy(&output.recv().await.unwrap().data));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(output_text.contains(&format!("harness-terminal {}", workspace.display())));
+        assert!(output_text.contains(&format!("--conversation {saved}")));
+        let (_, repeated) = json_req(&app, "POST", &endpoint, retry()).await;
+        assert_eq!(repeated["recovery"], "already_connected");
+        assert_eq!(state.terminals.list_for_conversation(id).len(), 1);
+        let (status, _) = json_req(
+            &app,
+            "DELETE",
+            &format!("{terminal}/terminal_antigravity_main"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn host_worktrees_matches_chat_contract_and_reports_non_repositories() {
+    let (cfg, dir) = temp_config("worktree-list");
+    let app = build_router(Arc::new(AppState::from_config(cfg).unwrap()));
+    let (_, hosts) = json_req(&app, "GET", "/v1/hosts", None).await;
+    let host_id = hosts["hosts"][0]["host_id"].as_str().unwrap();
+    let repo = dir.join("repo with spaces");
+    std::fs::create_dir(&repo).unwrap();
+    let mut url =
+        reqwest::Url::parse(&format!("http://localhost/v1/hosts/{host_id}/worktrees")).unwrap();
+    url.query_pairs_mut()
+        .append_pair("path", &repo.to_string_lossy());
+    let route = format!("{}?{}", url.path(), url.query().unwrap());
+
+    let (status, failure) = json_req(&app, "GET", &route, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(failure.to_string().contains("not a git repository"));
+
+    let init = tokio::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "--quiet"])
+        .output()
+        .await
+        .unwrap();
+    assert!(init.status.success());
+    let (status, page) = json_req(&app, "GET", &route, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["object"], "list");
+    let worktrees = page["data"].as_array().unwrap();
+    assert_eq!(worktrees.len(), 1);
+    assert_eq!(worktrees[0]["is_main"], true);
+}
+
+#[tokio::test]
+async fn session_journal_matches_chat_contract_for_empty_and_saved_journals() {
+    let (cfg, dir) = temp_config("session-journal");
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    let app = build_router(state.clone());
+    let (_, agent) = json_req(
+        &app,
+        "POST",
+        "/api/agents",
+        Some(json!({"name": "journal-agent"})),
+    )
+    .await;
+    let (status, session) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "agent_id": agent["id"],
+            "title": "Journal example",
+            "workspace": dir,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_id = session["id"].as_str().unwrap();
+    let route = format!("/v1/sessions/{session_id}/journal");
+    let (status, empty) =
+        json_req(&app, "GET", &format!("{route}?order=desc&limit=100"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        empty,
+        json!({
+            "object": "list", "data": [], "first_id": null, "last_id": null, "has_more": false,
+        })
+    );
+
+    let plan_id = Uuid::new_v4();
+    let status_id = Uuid::new_v4();
+    let workflow_id = Uuid::new_v4();
+    let plan = json!({"source": "workflow", "steps": [{"id": "review", "name": "Review"}]});
+    let status_entry = json!({"status": "done", "text": "Reviewed"});
+    let session_bytes = rh_db::uuid_to_bytes(session_id).unwrap();
+    state
+        .db
+        .with_immediate_tx("seed_session_journal", |tx| {
+            for (position, id, kind, step, content) in [
+                (0, plan_id, 5, None, &plan),
+                (1, status_id, 1, Some("review"), &status_entry),
+            ] {
+                tx.execute(
+                    "INSERT INTO session_journal_entries
+                 (workspace_id, conversation_id, position, created_at, id, kind, workflow_id,
+                  step, content, idempotency_key)
+                 VALUES (?1, ?2, ?3, 1700000000, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rh_db::rusqlite::params![
+                        rh_db::DEFAULT_WORKSPACE_ID,
+                        session_bytes.as_slice(),
+                        position,
+                        id.as_bytes().as_slice(),
+                        kind,
+                        workflow_id.as_bytes().as_slice(),
+                        step,
+                        rh_db::encode(Some(&content.to_string()))?,
+                        id.simple().to_string(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (status, newest) =
+        json_req(&app, "GET", &format!("{route}?order=desc&limit=1"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(newest["first_id"], status_id.simple().to_string());
+    assert_eq!(newest["last_id"], status_id.simple().to_string());
+    assert_eq!(newest["has_more"], true);
+    assert_eq!(newest["data"][0]["kind"], "status");
+    assert_eq!(newest["data"][0]["content"], status_entry);
+    assert_eq!(newest["data"][0]["author"]["type"], "agent");
+
+    let older_url = format!("{route}?order=desc&after={}", status_id.simple());
+    let (status, older) = json_req(&app, "GET", &older_url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(older["first_id"], plan_id.simple().to_string());
+    assert_eq!(older["has_more"], false);
+    assert_eq!(older["data"][0]["kind"], "plan");
+    assert_eq!(older["data"][0]["content"], plan);
+    assert_eq!(older["data"][0]["author"]["type"], "omnigent");
+    assert_eq!(
+        older["data"][0]["workflow_id"],
+        workflow_id.simple().to_string()
+    );
+
+    let filtered_url = format!("{route}?kind=status&step=review");
+    let (status, filtered) = json_req(&app, "GET", &filtered_url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered["data"], newest["data"]);
+    let stale_url = format!("{route}?after={}", Uuid::new_v4().simple());
+    let (status, stale) = json_req(&app, "GET", &stale_url, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(stale.to_string().contains("stale_cursor"));
+}
+
+#[tokio::test]
 async fn health_info_branding_agents_sessions_fork_and_restart_reopen() {
     let (cfg, dir) = temp_config("core");
     let state = Arc::new(AppState::from_config(cfg.clone()).unwrap());
@@ -207,7 +729,8 @@ async fn health_info_branding_agents_sessions_fork_and_restart_reopen() {
     // SDK-03 extensions discovery + SDK-04 ConnectRPC workspace RPC
     let (st, ext_list) = json_req(&app, "GET", "/v1/extensions", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(ext_list.get("extensions").is_some());
+    assert_eq!(ext_list["object"], "list");
+    assert!(ext_list["data"].is_array());
 
     let (st, wf) = json_req(
         &app,
@@ -362,6 +885,7 @@ async fn live_tcp_sse_tail_no_replay_elicitation_and_ws_terminal() {
     );
     assert!(collected.contains("response.elicitation_request"));
     assert!(collected.contains("response.elicitation_resolved"));
+    assert!(collected.contains("event: response.elicitation_request\ndata: "));
     assert!(collected.contains("[DONE]"));
 
     // Create terminal & verify WebSocket upgrade handshake on /attach
@@ -460,7 +984,7 @@ async fn platform_routes_crud_and_persistence() {
         &app,
         "POST",
         "/v1/projects",
-        Some(json!({"name": "Alpha", "config": {"visibility": "private"}})),
+        Some(json!({"name": "Alpha", "config": {"visibility": "private", "icon": "A", "muted": true}})),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -469,6 +993,13 @@ async fn platform_routes_crud_and_persistence() {
     let (st, list_proj) = json_req(&app, "GET", "/v1/projects", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(list_proj["data"].as_array().unwrap().len(), 1);
+
+    let (st, sidebar_projects) = json_req(&app, "GET", "/v1/sessions/projects", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        sidebar_projects,
+        json!([{"id": pid, "name": "Alpha", "icon": "A", "muted": true}])
+    );
 
     // Session + comments + permissions + memory + workflow + gadget + policy + preferences + browser action
     let (st, sess) = json_req(
@@ -683,13 +1214,13 @@ async fn platform_routes_crud_and_persistence() {
 async fn base_path_and_static_web_ui_serving() {
     let (mut cfg, dir) = temp_config("basepath");
     cfg.base_path = "/rh".to_string();
-    let static_dir = std::path::PathBuf::from("../../../omnigent/server/static/web-ui");
-    let has_built_spa = static_dir.join("index.html").is_file();
-    assert!(
-        has_built_spa,
-        "expected built SPA at {}",
-        static_dir.display()
-    );
+    let static_dir = dir.join("web-ui");
+    std::fs::create_dir_all(&static_dir).unwrap();
+    std::fs::write(
+        static_dir.join("index.html"),
+        "<!doctype html><html><body>Rust Harness static fixture</body></html>",
+    )
+    .unwrap();
     cfg.web_ui_dir = Some(static_dir);
     let state = Arc::new(AppState::from_config(cfg).unwrap());
     let app = build_router(state);
@@ -712,7 +1243,7 @@ async fn base_path_and_static_web_ui_serving() {
         .await
         .unwrap();
     let html = String::from_utf8_lossy(&body);
-    assert!(html.to_ascii_lowercase().contains("<!doctype html"));
+    assert!(html.contains("Rust Harness static fixture"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -765,9 +1296,20 @@ async fn live_runner_restart_recovery_and_bundle_agent_endpoint() {
     // Verify /v1/sessions/{id}/agent returns loaded bundle & subagents
     let (st, sess_agent) = json_req(&app, "GET", &format!("/v1/sessions/{sid}/agent"), None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(sess_agent["harness"], "codex-native");
     assert_eq!(
         sess_agent["config"]["executor"]["config"]["harness"],
         "codex-native"
+    );
+
+    let (status, entries) = json_req(&app, "GET", "/v1/agents?scope=user", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        entries["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["id"] == aid && row["harness"] == "codex-native" })
     );
     assert_eq!(
         sess_agent["config"]["sub_agents"]["gemini"]["model"],
@@ -778,8 +1320,8 @@ async fn live_runner_restart_recovery_and_bundle_agent_endpoint() {
     let legacy_src = dir.join("legacy-src");
     std::fs::create_dir_all(&legacy_src).unwrap();
     std::fs::write(
-        legacy_src.join("antigravity-native-ui.yaml"),
-        "name: antigravity-native-ui\nexecutor:\n  harness: antigravity-native\nspawn: true\n",
+        legacy_src.join("antigravity-legacy-ui.yaml"),
+        "name: antigravity-legacy-ui\nexecutor:\n  harness: antigravity-native\nspawn: true\n",
     )
     .unwrap();
     let archive_dest = dir.join("artifacts/legacy-agy/abc123sha");
@@ -789,24 +1331,35 @@ async fn live_runner_restart_recovery_and_bundle_agent_endpoint() {
         .arg(&archive_dest)
         .args(["-C"])
         .arg(&legacy_src)
-        .arg("./antigravity-native-ui.yaml")
+        .arg("./antigravity-legacy-ui.yaml")
         .status()
         .unwrap();
     assert!(tar_status.success());
 
-    let (st, leg_agent) = json_req(
-        &app,
-        "POST",
-        "/v1/agents",
-        Some(json!({
-            "name": "antigravity-native-ui",
-            "kind": "server",
-            "bundle_location": "legacy-agy/abc123sha",
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let leg_id = leg_agent["id"].as_str().unwrap();
+    let leg_agent = state
+        .agents()
+        .create(rh_db::CreateAgentParams {
+            agent_id: rh_db::generate_uuid_hex(),
+            name: "antigravity-legacy-ui".to_string(),
+            kind: Some("server".to_string()),
+            bundle_location: "legacy-agy/abc123sha".to_string(),
+            description: None,
+            created_by: None,
+        })
+        .unwrap();
+    let leg_id = leg_agent.id.as_str();
+    let (status, entries) = json_req(&app, "GET", "/v1/agents", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        entries["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["id"] == leg_id && row["harness"] == "antigravity-native" })
+    );
+    let (status, legacy_agent) = json_req(&app, "GET", &format!("/v1/agents/{leg_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy_agent["harness"], "antigravity-native");
     let (st, leg_cfg) = json_req(&app, "GET", &format!("/v1/agents/{leg_id}/config"), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
@@ -1053,5 +1606,607 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":12,"cached_input_tokens
     assert_eq!(after_cancel["status"], "idle");
 
     server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ui_bootstrap_routes_builtin_agents_and_request_id_parity() {
+    let (cfg, _) = temp_config("ui-bootstrap-parity");
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    let app = build_router(state);
+
+    // 1. Every HTTP response emits x-request-id
+    let raw_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_resp.status(), StatusCode::OK);
+    assert!(
+        raw_resp.headers().get("x-request-id").is_some(),
+        "x-request-id response header missing"
+    );
+
+    // 2. Fresh DB seeds built-in server agents with deterministic IDs and harnesses
+    let (st, agents) = json_req(&app, "GET", "/v1/agents", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let rows = agents["data"].as_array().unwrap();
+    for expected in [
+        "antigravity-native-ui",
+        "codex-native-ui",
+        "opencode-native-ui",
+        "copilot",
+    ] {
+        let row = rows
+            .iter()
+            .find(|r| r["name"] == expected)
+            .unwrap_or_else(|| panic!("missing seeded built-in agent {expected}"));
+        assert_eq!(row["builtin"], true);
+        assert!(row["harness"].as_str().is_some());
+    }
+
+    // 3. Sidebar shared visibility & UI bootstrap endpoints never 400/404/405
+    let (st, shared) = json_req(&app, "GET", "/v1/sessions?visibility=shared", None).await;
+    assert_eq!(st, StatusCode::OK, "shared sessions failed: {shared}");
+    assert!(shared["data"].is_array());
+
+    let (st, order) = json_req(&app, "GET", "/v1/projects/order", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(order["sort_mode"], "alphabetical");
+    let (st, order2) = json_req(
+        &app,
+        "PUT",
+        "/v1/projects/order",
+        Some(json!({"ordered_project_ids": ["p1", "p2"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(order2["sort_mode"], "manual");
+
+    let (st, tz) = json_req(
+        &app,
+        "PUT",
+        "/v1/scheduled-tasks/default-timezone",
+        Some(json!({"timezone": "UTC"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tz["timezone"], "UTC");
+
+    let (st, st_inbox) = json_req(&app, "GET", "/v1/scheduled-tasks/inbox", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(st_inbox["data"].is_array());
+
+    let (st, st_list) = json_req(&app, "GET", "/v1/scheduled-tasks", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(st_list["scheduled_tasks"].is_array());
+
+    let (st, inbox) = json_req(&app, "GET", "/v1/inbox/items", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(inbox["data"].is_array());
+    assert_eq!(inbox["unread_count"], 0);
+
+    let (st, marked) = json_req(&app, "POST", "/v1/inbox/items/mark-read", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(marked["marked_ids"].is_array());
+
+    let (st, policies) = json_req(&app, "GET", "/v1/policies", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(policies["object"], "list");
+    assert!(policies["data"].is_array());
+
+    let (st, harnesses) = json_req(&app, "GET", "/v1/harnesses", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(harnesses["data"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(harnesses["setup_steps"].is_object());
+
+    let (st, sharing) = json_req(&app, "GET", "/v1/sharing", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sharing["object"], "sharing");
+    assert_eq!(sharing["editable"], true);
+    let (st, sharing2) = json_req(
+        &app,
+        "PUT",
+        "/v1/sharing",
+        Some(json!({"public_sharing": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sharing2["public_sharing_enabled"], true);
+
+    let (st, shelf) = json_req(&app, "GET", "/v1/gadgets/shelf", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(shelf["object"], "list");
+
+    let (st, mcp_svc) = json_req(&app, "GET", "/v1/mcp-registry/services", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_svc["object"], "list");
+
+    let (st, hosts) = json_req(&app, "GET", "/v1/hosts", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let hid = hosts["hosts"][0]["host_id"].as_str().unwrap();
+    let (st, models) = json_req(
+        &app,
+        "GET",
+        &format!("/v1/hosts/{hid}/harnesses/codex-native/model-options"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(models["models"].as_array().is_some_and(|m| !m.is_empty()));
+
+    let (st, sess) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({"title": "PR+Journal"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = sess["id"].as_str().unwrap();
+    let (st, prs) = json_req(
+        &app,
+        "GET",
+        &format!("/v1/sessions/{sid}/pull-requests"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prs["object"], "list");
+
+    let (st, sg) = json_req(&app, "GET", &format!("/v1/gadgets/sessions/{sid}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sg["object"], "list");
+
+    let (st, je) = json_req(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/journal"),
+        Some(json!({"kind": "status", "step": "verify", "data": {"ok": true}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(je["kind"], "status");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_runner_handles_lingering_fd_partial_error_tool_steps_and_pwd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (cfg, dir) = temp_config("live-runner-stream-edge-cases");
+    let ws = dir.join("custom_workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+
+    // Helper to write executable mock harness scripts
+    let write_script = |name: &str, body: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+
+    let app = build_router(state.clone());
+    let (_, agents) = json_req(&app, "GET", "/v1/agents", None).await;
+    let agy_id = agents["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "antigravity-native-ui")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let oc_id = agents["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "opencode-native-ui")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Case 1: Antigravity emits terminal `result` SUCCESS while background `sleep 30` holds stdout FD open,
+    // AND verifies PWD matches session workspace!
+    let pwd_record = dir.join("recorded_pwd.txt");
+    let agy_ok_script = write_script(
+        "mock_agy_lingering.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$PWD\" > '{}'\n(sleep 30) &\necho '{{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{{\"model\":\"test-model\"}}}}'\necho '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c1\",\"step_type\":\"agent_response\",\"text_delta\":\"Finished \"}}}}'\necho '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"Finished cleanly\"}}}}'\nsleep 30\n",
+            pwd_record.display()
+        ),
+    );
+    state
+        .live_runner
+        .set_executable_override("antigravity-native", agy_ok_script);
+
+    let (st, s1) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({"title": "AgyLingeringFD", "agent_id": agy_id, "workspace": ws})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid1 = s1["id"].as_str().unwrap().to_string();
+    let t0 = std::time::Instant::now();
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid1}/events"),
+        Some(json!({"type": "message", "data": {"role": "user", "content": [{"type": "input_text", "text": "go"}]}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let mut got_ok = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (_, items) = json_req(&app, "GET", &format!("/v1/sessions/{sid1}/items"), None).await;
+        if items["data"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|it| it["role"] == "assistant" && it.to_string().contains("Finished cleanly"))
+        }) {
+            got_ok = true;
+            break;
+        }
+    }
+    assert!(
+        got_ok,
+        "expected fast completion despite lingering stdout FD"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "turn waited too long: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pwd_record).unwrap(),
+        ws.to_string_lossy()
+    );
+
+    // Case 2: Explicit failure AFTER partial text output MUST NOT be masked as success!
+    let agy_fail_script = write_script(
+        "mock_agy_partial_error.sh",
+        "#!/bin/sh\necho '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c2\",\"step_type\":\"agent_response\",\"text_delta\":\"Partial output before crash\"}}'\necho '{\"event\":\"result\",\"result\":{\"conversation_id\":\"c2\",\"status\":\"ERROR\",\"response\":\"Partial output before crash\",\"error\":\"upstream rate limit\"}}'\nexit 0\n",
+    );
+    state
+        .live_runner
+        .set_executable_override("antigravity-native", agy_fail_script);
+    let (st, s2) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({"title": "AgyPartialError", "agent_id": agy_id, "workspace": ws})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid2 = s2["id"].as_str().unwrap().to_string();
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid2}/events"),
+        Some(json!({"type": "message", "data": {"role": "user", "content": [{"type": "input_text", "text": "fail"}]}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let mut saw_error_item = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (_, items) = json_req(&app, "GET", &format!("/v1/sessions/{sid2}/items"), None).await;
+        if items["data"].as_array().is_some_and(|a| {
+            a.iter().any(|it| {
+                it["status"] == "failed" || it.to_string().contains("upstream rate limit")
+            })
+        }) {
+            saw_error_item = true;
+            break;
+        }
+    }
+    assert!(
+        saw_error_item,
+        "explicit error after partial text output was masked!"
+    );
+
+    // Case 3: OpenCode intermediate tool-calls `step_finish` MUST NOT stop early; waits for final `stop`
+    let oc_multi_step = write_script(
+        "mock_oc_multistep.sh",
+        "#!/bin/sh\necho '{\"type\":\"tool_use\",\"sessionID\":\"oc1\",\"part\":{\"callID\":\"t1\",\"tool\":\"read\",\"state\":{\"status\":\"completed\",\"input\":{\"path\":\"SPEC.md\"}}}}'\necho '{\"type\":\"step_finish\",\"sessionID\":\"oc1\",\"part\":{\"reason\":\"tool-calls\",\"tokens\":{\"input\":10,\"output\":5}}}'\nsleep 0.2\necho '{\"type\":\"text\",\"sessionID\":\"oc1\",\"part\":{\"text\":\"All 4 fixtures written cleanly\"}}'\necho '{\"type\":\"step_finish\",\"sessionID\":\"oc1\",\"part\":{\"reason\":\"stop\",\"tokens\":{\"input\":20,\"output\":10}}}'\n(sleep 30) &\nsleep 30\n",
+    );
+    state
+        .live_runner
+        .set_executable_override("opencode-native", oc_multi_step);
+    let (st, s3) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({"title": "OcMultiStep", "agent_id": oc_id, "workspace": ws})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid3 = s3["id"].as_str().unwrap().to_string();
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid3}/events"),
+        Some(json!({"type": "message", "data": {"role": "user", "content": [{"type": "input_text", "text": "edit"}]}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let mut oc_done = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (_, items) = json_req(&app, "GET", &format!("/v1/sessions/{sid3}/items"), None).await;
+        if items["data"].as_array().is_some_and(|a| {
+            a.iter().any(|it| {
+                it["role"] == "assistant"
+                    && it.to_string().contains("All 4 fixtures written cleanly")
+            })
+        }) {
+            oc_done = true;
+            break;
+        }
+    }
+    assert!(
+        oc_done,
+        "OpenCode multi-step tool_use -> stop did not complete cleanly"
+    );
+}
+
+#[tokio::test]
+async fn environment_changes_github_info_sharing_and_sdk_bridge_dispatch() {
+    use axum::routing::post as axum_post;
+
+    // 1. Spin up a deterministic mock HTTP API implementing Anthropic Messages + OpenAI Responses + Chat Completions
+    let mock_router = axum::Router::new()
+        .route(
+            "/v1/messages",
+            axum_post(|axum::Json(body): axum::Json<JsonValue>| async move {
+                let model = body
+                    .get("model")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("claude-sonnet-4-5")
+                    .to_string();
+                if model == "force-mismatch-model" {
+                    return axum::Json(json!({
+                        "id": "msg_bad",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "wrong-swapped-model",
+                        "content": [{ "type": "text", "text": "swapped" }]
+                    }));
+                }
+                axum::Json(json!({
+                    "id": "msg_ok",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [{ "type": "text", "text": "CLAUDE_SDK_LIVE_BRIDGE_OK" }],
+                    "usage": { "input_tokens": 12, "output_tokens": 6 }
+                }))
+            }),
+        )
+        .route(
+            "/responses",
+            axum_post(|axum::Json(body): axum::Json<JsonValue>| async move {
+                let model = body
+                    .get("model")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("gpt-5.4")
+                    .to_string();
+                axum::Json(json!({
+                    "id": "resp_ok",
+                    "model": model,
+                    "output_text": "OPENAI_AGENTS_SDK_BRIDGE_OK",
+                    "usage": { "input_tokens": 9, "output_tokens": 5 }
+                }))
+            }),
+        )
+        .route(
+            "/chat/completions",
+            axum_post(|axum::Json(body): axum::Json<JsonValue>| async move {
+                let model = body
+                    .get("model")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("mock-model")
+                    .to_string();
+                axum::Json(json!({
+                    "id": "cmpl_ok",
+                    "model": model,
+                    "choices": [{ "message": { "role": "assistant", "content": "GENERIC_SDK_BRIDGE_OK" } }]
+                }))
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let (cfg, dir) = temp_config("sdk-step2");
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    let app = build_router(state.clone());
+    let ws = dir.join("ws_sdk");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("hello.txt"), "hello").unwrap();
+
+    // Verify Step 2 endpoints: /changes, /resources/github, ?base=host 404 on absent file, page_boundary, sharing, project object
+    let (st_list, list_body) = json_req(&app, "GET", "/v1/sessions", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    assert!(list_body.as_object().unwrap().contains_key("page_boundary"));
+
+    let (st_sh, sh_body) = json_req(&app, "GET", "/v1/sharing", None).await;
+    assert_eq!(st_sh, StatusCode::OK);
+    assert_eq!(sh_body["public_sharing_enabled"], true);
+    assert_eq!(sh_body["sibling_session_destinations"], "any_host");
+    assert_eq!(sh_body["public_sharing_max_level_options"], json!(["read"]));
+
+    let (st_pr, pr_body) = json_req(
+        &app,
+        "POST",
+        "/v1/projects",
+        Some(json!({ "name": "Contract Proj" })),
+    )
+    .await;
+    assert_eq!(st_pr, StatusCode::CREATED);
+    assert_eq!(pr_body["object"], "project");
+
+    let (st_s, sess) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({ "title": "EnvCheck", "workspace": ws.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st_s, StatusCode::CREATED);
+    let sid = sess["id"].as_str().unwrap();
+
+    let (st_ch, ch_body) = json_req(
+        &app,
+        "GET",
+        &format!("/v1/sessions/{sid}/resources/environments/default/changes"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ch, StatusCode::OK);
+    assert_eq!(ch_body["object"], "list");
+    assert_eq!(ch_body["has_more"], false);
+
+    let (st_gh, gh_body) = json_req(
+        &app,
+        "GET",
+        &format!("/v1/sessions/{sid}/resources/github"),
+        None,
+    )
+    .await;
+    assert_eq!(st_gh, StatusCode::OK);
+    assert_eq!(gh_body["object"], "session.github.info");
+
+    let (st_missing_host, _) = json_req(
+        &app,
+        "GET",
+        &format!("/v1/sessions/{sid}/resources/environments/default/filesystem/nonexistent_rh_probe_xyz/labels?base=host"),
+        None,
+    )
+    .await;
+    assert_eq!(st_missing_host, StatusCode::NOT_FOUND);
+
+    // Override SDK bridges to our local mock server and verify claude-sdk, openai-agents, codex, pi, antigravity, and strict ADR-005 rejection
+    for h in [
+        "claude-sdk",
+        "openai-agents",
+        "codex",
+        "pi",
+        "antigravity",
+        "cursor",
+        "goose",
+        "qwen",
+        "hermes",
+    ] {
+        state.live_runner.set_executable_override(h, &mock_base);
+    }
+
+    for (harness, model, expected_text) in [
+        (
+            "claude-sdk",
+            "claude-sonnet-4-5",
+            "CLAUDE_SDK_LIVE_BRIDGE_OK",
+        ),
+        ("openai-agents", "gpt-5.4", "OPENAI_AGENTS_SDK_BRIDGE_OK"),
+        ("codex", "gpt-5.4", "GENERIC_SDK_BRIDGE_OK"),
+        ("pi", "pi-default", "GENERIC_SDK_BRIDGE_OK"),
+        ("goose", "goose-default", "GENERIC_SDK_BRIDGE_OK"),
+    ] {
+        let (st_c, s_obj) = json_req(
+            &app,
+            "POST",
+            "/v1/sessions",
+            Some(json!({
+                "title": format!("SDK {harness}"),
+                "workspace": ws.to_string_lossy(),
+                "model_override": model,
+                "harness_override": harness,
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED);
+        let sdk_sid = s_obj["id"].as_str().unwrap();
+        let (st_e, _) = json_req(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{sdk_sid}/events"),
+            Some(json!({
+                "type": "message",
+                "data": { "role": "user", "content": [{ "type": "input_text", "text": "ping sdk" }] }
+            })),
+        )
+        .await;
+        assert_eq!(st_e, StatusCode::ACCEPTED);
+
+        let mut got_reply = String::new();
+        for _ in 0..80 {
+            let (_, items) =
+                json_req(&app, "GET", &format!("/v1/sessions/{sdk_sid}/items"), None).await;
+            let text = items.to_string();
+            if text.contains(expected_text) {
+                got_reply = text;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            got_reply.contains(expected_text),
+            "expected {expected_text} for {harness}, got: {got_reply}"
+        );
+    }
+
+    // ADR-005 silent model swap MUST fail closed (never succeed with wrong model)
+    let (_, bad_s) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "title": "SDK Model Swap Reject",
+            "workspace": ws.to_string_lossy(),
+            "model_override": "force-mismatch-model",
+            "harness_override": "claude-sdk",
+        })),
+    )
+    .await;
+    let bad_sid = bad_s["id"].as_str().unwrap();
+    let _ = json_req(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{bad_sid}/events"),
+        Some(json!({
+            "type": "message",
+            "data": { "role": "user", "content": [{ "type": "input_text", "text": "ping mismatch" }] }
+        })),
+    )
+    .await;
+    let mut saw_error = false;
+    for _ in 0..80 {
+        let (_, meta) = json_req(&app, "GET", &format!("/v1/sessions/{bad_sid}"), None).await;
+        if meta["status"] == "failed" {
+            saw_error = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_error,
+        "ADR-005 silent model substitution must transition session to error"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

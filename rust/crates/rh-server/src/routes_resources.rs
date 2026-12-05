@@ -1,5 +1,6 @@
 //! Session file resources, workspace FS/search/git, terminals, WebSockets, hosts, and harnesses.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,8 +11,8 @@ use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
 use rh_core::{ResolvePathOptions, canonicalize_harness, resolve_paths};
 use rh_db::{
@@ -19,7 +20,7 @@ use rh_db::{
     rusqlite, uuid_to_bytes,
 };
 use rh_harnesses::registry::DefaultAuthCheckHook;
-use rh_pty::{PtySessionConfig, TerminalKey, TerminalOutputChunk};
+use rh_pty::{PtySessionConfig, TerminalEntryInfo, TerminalKey, TerminalOutputChunk};
 use rh_runner::{
     ContentSearchOptions, FuzzySearchOptions, ListDirectoryOptions, ReadFileOptions,
     RunnerTunnelFrame, WorkspaceFs, content_search_with_options, fuzzy_file_search_with_options,
@@ -27,7 +28,7 @@ use rh_runner::{
 };
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::error::{ServerError, ServerResult};
 use crate::routes_core::{ListQuery, parse_sort_order};
@@ -62,6 +63,34 @@ pub fn resource_routes() -> Router<Arc<AppState>> {
                 .delete(delete_environments),
         )
         .route(
+            "/v1/sessions/{id}/resources/environments/{environment}",
+            get(get_workspace_environment),
+        )
+        .route(
+            "/v1/sessions/{id}/resources/environments/{environment}/filesystem",
+            get(get_environment_root),
+        )
+        .route(
+            "/v1/sessions/{id}/resources/environments/{environment}/filesystem/{*path}",
+            get(get_environment_path),
+        )
+        .route(
+            "/v1/sessions/{id}/resources/environments/{environment}/search",
+            get(search_environment_root),
+        )
+        .route(
+            "/v1/sessions/{id}/resources/environments/{environment}/search/{*path}",
+            get(search_environment_path),
+        )
+        .route(
+            "/v1/sessions/{id}/resources/environments/{environment}/changes",
+            get(list_environment_changes),
+        )
+        .route(
+            "/v1/sessions/{id}/resources/github",
+            get(get_session_github_info),
+        )
+        .route(
             "/v1/sessions/{id}/filesystem",
             get(session_fs_list)
                 .put(session_fs_write)
@@ -94,7 +123,7 @@ pub fn resource_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/v1/sessions/{id}/resources/terminals/{tid}",
-            delete(delete_terminal),
+            get(get_terminal).delete(delete_terminal),
         )
         .route(
             "/v1/sessions/{id}/resources/terminals/{tid}/shell",
@@ -138,6 +167,10 @@ pub fn resource_routes() -> Router<Arc<AppState>> {
         .route(
             "/v1/hosts/{id}/harnesses/{h}/logout",
             post(host_harness_logout),
+        )
+        .route(
+            "/v1/hosts/{id}/harnesses/{h}/model-options",
+            get(host_harness_model_options),
         )
         .route(
             "/v1/hosts/{id}/harnesses/{h}/install",
@@ -411,14 +444,285 @@ fn resolve_session_workspace(state: &AppState, id: &str) -> ServerResult<Workspa
         .conversations()
         .get_conversation(id)?
         .ok_or_else(|| ServerError::not_found(format!("session {id} not found")))?;
-    let root = conv
-        .workspace
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.artifact_dir.join("workspaces").join(&conv.id));
-    if !root.exists() {
-        std::fs::create_dir_all(&root)?;
+    let root = match session_workspace_path(state, &conv)? {
+        Some(root) => root,
+        None => {
+            let root = state.artifact_dir.join("workspaces").join(&conv.id);
+            std::fs::create_dir_all(&root)?;
+            root
+        }
+    };
+    Ok(WorkspaceFs::new(root)?)
+}
+
+/// Find a saved workspace or inherit the parent's workspace for a legacy child.
+pub(crate) fn session_workspace_path(
+    state: &AppState,
+    conv: &rh_db::Conversation,
+) -> ServerResult<Option<PathBuf>> {
+    let path = |conv: &rh_db::Conversation| {
+        conv.workspace
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(root) = path(conv) {
+        return Ok(Some(root));
+    }
+    let mut parent = conv.parent_conversation_id.clone();
+    let mut visited = HashSet::from([conv.id.clone()]);
+    while let Some(id) = parent {
+        if !visited.insert(id.clone()) {
+            return Err(ServerError::bad_request("invalid session ancestry"));
+        }
+        let Some(ancestor) = state.conversations().get_conversation(&id)? else {
+            break;
+        };
+        if let Some(root) = path(&ancestor) {
+            return Ok(Some(root));
+        }
+        parent = ancestor.parent_conversation_id;
+    }
+    Ok(None)
+}
+
+fn workspace_environment(
+    state: &AppState,
+    id: &str,
+    environment: &str,
+) -> ServerResult<WorkspaceFs> {
+    if environment != "default" {
+        return Err(ServerError::not_found("environment not found"));
+    }
+    let conv = state
+        .conversations()
+        .get_conversation(id)?
+        .ok_or_else(|| ServerError::not_found("session not found"))?;
+    let root = session_workspace_path(state, &conv)?
+        .ok_or_else(|| ServerError::not_found("no workspace is assigned to this session"))?;
+    if !root.is_absolute() {
+        return Err(ServerError::bad_request(
+            "the saved workspace must be an absolute path",
+        ));
     }
     Ok(WorkspaceFs::new(root)?)
+}
+
+async fn get_workspace_environment(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, environment)): AxumPath<(String, String)>,
+) -> ServerResult<Json<JsonValue>> {
+    let fs = workspace_environment(&state, &id, &environment)?;
+    Ok(Json(json!({
+        "id": environment,
+        "type": "environment",
+        "metadata": {
+            "root": fs.root(),
+            "reachable": {
+                "unconfined": false,
+                "roots": [{ "path": fs.root(), "access": "read", "origin": "cwd" }],
+            },
+        },
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EnvironmentBrowseQuery {
+    base: Option<String>,
+    limit: Option<usize>,
+    after: Option<String>,
+    order: Option<String>,
+    download: Option<bool>,
+    q: Option<String>,
+    include: Option<String>,
+    exclude: Option<String>,
+}
+
+fn environment_relative_path(
+    fs: &WorkspaceFs,
+    path: &str,
+    base: Option<&str>,
+) -> ServerResult<String> {
+    match base {
+        None => Ok(WorkspaceFs::validate_relative_path(path)?),
+        Some("host") => {
+            if path.trim().is_empty() {
+                return Err(ServerError::forbidden(
+                    "path is outside this session's workspace",
+                ));
+            }
+            let absolute = if cfg!(windows) || path.starts_with('/') {
+                PathBuf::from(path)
+            } else {
+                Path::new("/").join(path)
+            };
+            if let Ok(relative) = absolute.strip_prefix(fs.root()) {
+                return Ok(WorkspaceFs::validate_relative_path(
+                    &relative.to_string_lossy(),
+                )?);
+            }
+            if !absolute.exists() {
+                return Err(ServerError::not_found("path not found on host"));
+            }
+            Err(ServerError::forbidden(
+                "path is outside this session's workspace",
+            ))
+        }
+        Some(_) => Err(ServerError::bad_request("invalid filesystem base")),
+    }
+}
+
+async fn get_environment_root(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, environment)): AxumPath<(String, String)>,
+    Query(query): Query<EnvironmentBrowseQuery>,
+) -> ServerResult<Response> {
+    read_environment_path(&state, &id, &environment, "", query).await
+}
+
+async fn get_environment_path(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, environment, path)): AxumPath<(String, String, String)>,
+    Query(query): Query<EnvironmentBrowseQuery>,
+) -> ServerResult<Response> {
+    read_environment_path(&state, &id, &environment, &path, query).await
+}
+
+async fn read_environment_path(
+    state: &AppState,
+    id: &str,
+    environment: &str,
+    path: &str,
+    query: EnvironmentBrowseQuery,
+) -> ServerResult<Response> {
+    let fs = workspace_environment(state, id, environment)?;
+    let rel = environment_relative_path(&fs, path, query.base.as_deref())?;
+    let (_, target) = fs.resolve_existing(&rel)?;
+    if target.is_dir() {
+        if query.download == Some(true) {
+            return Err(ServerError::bad_request("cannot download a directory"));
+        }
+        let order = match parse_sort_order(query.order.as_deref())? {
+            SortOrder::Asc => rh_runner::SortOrder::Asc,
+            SortOrder::Desc => rh_runner::SortOrder::Desc,
+        };
+        let mut page = fs.list_directory(
+            &rel,
+            ListDirectoryOptions {
+                order,
+                limit: Some(query.limit.unwrap_or(20).clamp(1, 1000)),
+                after: query.after,
+                ..Default::default()
+            },
+        )?;
+        if query.base.as_deref() == Some("host") {
+            for entry in &mut page.entries {
+                entry.path.clone_from(&entry.name);
+            }
+        }
+        return Ok(Json(json!({
+            "object": "list",
+            "data": page.entries,
+            "first_id": page.first_id,
+            "last_id": page.last_id,
+            "has_more": page.has_more,
+        }))
+        .into_response());
+    }
+    if query.download == Some(true) {
+        if !target.is_file() {
+            return Err(ServerError::bad_request("path is not a regular file"));
+        }
+        let file = tokio::fs::File::open(target).await?;
+        let length = file.metadata().await?.len();
+        let chunks = futures::stream::try_unfold(file, |mut file| async move {
+            let mut bytes = vec![0; 64 * 1024];
+            let size = file.read(&mut bytes).await?;
+            bytes.truncate(size);
+            Ok::<_, std::io::Error>((size != 0).then_some((bytes, file)))
+        });
+        let mut response = Response::new(Body::from_stream(chunks));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        return Ok(response);
+    }
+    let file = fs.read_file(&rel, ReadFileOptions::default())?;
+    let (encoding, content_type) = match file.encoding {
+        rh_runner::FileEncoding::Utf8 => ("utf-8", "text/plain"),
+        rh_runner::FileEncoding::Base64 => ("base64", "application/octet-stream"),
+    };
+    Ok(Json(json!({
+        "object": "session.environment.filesystem.file_content",
+        "path": file.path,
+        "encoding": encoding,
+        "content_type": content_type,
+        "content": file.content,
+        "bytes": file.bytes,
+        "truncated": file.truncated,
+    }))
+    .into_response())
+}
+
+async fn search_environment_root(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, environment)): AxumPath<(String, String)>,
+    Query(query): Query<EnvironmentBrowseQuery>,
+) -> ServerResult<Json<JsonValue>> {
+    search_environment(&state, &id, &environment, "", query)
+}
+
+async fn search_environment_path(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, environment, path)): AxumPath<(String, String, String)>,
+    Query(query): Query<EnvironmentBrowseQuery>,
+) -> ServerResult<Json<JsonValue>> {
+    search_environment(&state, &id, &environment, &path, query)
+}
+
+fn search_environment(
+    state: &AppState,
+    id: &str,
+    environment: &str,
+    path: &str,
+    query: EnvironmentBrowseQuery,
+) -> ServerResult<Json<JsonValue>> {
+    let fs = workspace_environment(state, id, environment)?;
+    let rel = environment_relative_path(&fs, path, query.base.as_deref())?;
+    let (_, target) = fs.resolve_existing(&rel)?;
+    let patterns = |raw: Option<String>| {
+        raw.unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let result = fuzzy_file_search_with_options(
+        &target,
+        query.q.as_deref().unwrap_or(""),
+        &FuzzySearchOptions {
+            limit: query.limit.unwrap_or(500).clamp(1, 1000),
+            include_globs: patterns(query.include),
+            exclude_globs: patterns(query.exclude),
+            ..Default::default()
+        },
+    )?;
+    let entries = result.matches.iter().map(|found| {
+        let path = if rel.is_empty() || query.base.as_deref() == Some("host") {
+            found.path.clone()
+        } else {
+            format!("{rel}/{}", found.path)
+        };
+        json!({ "id": path, "path": path, "type": "file", "name": found.name, "bytes": found.bytes, "modified_at": found.modified_at })
+    }).collect::<Vec<_>>();
+    Ok(Json(
+        json!({ "object": "list", "data": entries, "has_more": false, "truncated": result.truncated }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,6 +836,66 @@ async fn session_content_search(
         },
     )?;
     Ok(Json(serde_json::to_value(res)?))
+}
+
+async fn list_environment_changes(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, environment)): AxumPath<(String, String)>,
+) -> ServerResult<Json<JsonValue>> {
+    let fs = workspace_environment(&state, &id, &environment)?;
+    let data = match git_status(fs.root()).await {
+        Ok(report) => report
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let status = if entry.worktree_status == '?' || entry.index_status == '?' {
+                    "untracked"
+                } else if entry.worktree_status == 'D' || entry.index_status == 'D' {
+                    "deleted"
+                } else if entry.index_status == 'A' {
+                    "added"
+                } else {
+                    "modified"
+                };
+                json!({
+                    "path": entry.path,
+                    "status": status,
+                    "kind": "file",
+                })
+            })
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    Ok(Json(json!({
+        "object": "list",
+        "data": data,
+        "has_more": false,
+    })))
+}
+
+async fn get_session_github_info(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ServerResult<Json<JsonValue>> {
+    let fs = resolve_session_workspace(&state, &id)?;
+    match git_status(fs.root()).await {
+        Ok(report) => Ok(Json(json!({
+            "object": "session.github.info",
+            "available": true,
+            "branch": report.branch,
+            "base_ref": JsonValue::Null,
+            "repo": JsonValue::Null,
+            "pr": JsonValue::Null,
+            "prs": [],
+            "gh_available": false,
+            "authenticated": false,
+        }))),
+        Err(_) => Ok(Json(json!({
+            "object": "session.github.info",
+            "available": false,
+            "reason": "not_a_git_repo",
+        }))),
+    }
 }
 
 async fn session_git_changes(
@@ -656,7 +1020,7 @@ async fn list_terminals(
     }
     let entries = state.terminals.list_for_conversation(&norm);
     let terminals: Vec<JsonValue> = entries
-        .into_iter()
+        .iter()
         .map(|e| {
             json!({
                 "id": e.key.terminal_name,
@@ -671,7 +1035,60 @@ async fn list_terminals(
             })
         })
         .collect();
-    Ok(Json(json!({ "terminals": terminals })))
+    let data = entries.iter().map(terminal_resource).collect::<Vec<_>>();
+    Ok(Json(
+        json!({ "object": "list", "data": data, "terminals": terminals, "has_more": false }),
+    ))
+}
+
+fn terminal_resource_id(key: &TerminalKey) -> String {
+    let clean = |value: &str| {
+        let mut clean = String::new();
+        for ch in value.trim().chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                clean.push(ch);
+            } else if !clean.ends_with('_') {
+                clean.push('_');
+            }
+        }
+        let clean = clean.trim_matches('_');
+        if clean.is_empty() {
+            "resource".to_owned()
+        } else {
+            clean.to_owned()
+        }
+    };
+    format!(
+        "terminal_{}_{}",
+        clean(&key.terminal_name),
+        clean(&key.session_key)
+    )
+}
+
+fn terminal_resource(entry: &TerminalEntryInfo) -> JsonValue {
+    json!({
+        "id": terminal_resource_id(&entry.key),
+        "type": "terminal",
+        "name": entry.key.terminal_name,
+        "metadata": {
+            "terminal_name": entry.key.terminal_name,
+            "session_key": entry.key.session_key,
+            "running": entry.alive,
+        },
+    })
+}
+
+fn find_terminal_key(state: &AppState, id: &str, terminal: &str) -> TerminalKey {
+    let norm = normalize_uuid(id);
+    state
+        .terminals
+        .list_for_conversation(&norm)
+        .into_iter()
+        .find(|entry| terminal_resource_id(&entry.key) == terminal)
+        .map_or_else(
+            || TerminalKey::new(norm, terminal, "default"),
+            |entry| entry.key,
+        )
 }
 
 async fn create_terminal(
@@ -687,6 +1104,7 @@ async fn create_terminal(
     let tid = body
         .get("terminal_name")
         .or_else(|| body.get("id"))
+        .or_else(|| body.get("terminal"))
         .and_then(JsonValue::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("term_{}", &generate_uuid_hex()[..8]));
@@ -701,7 +1119,7 @@ async fn create_terminal(
     let mut cfg = PtySessionConfig {
         cols,
         rows,
-        cwd: conv.workspace.map(PathBuf::from),
+        cwd: session_workspace_path(&state, &conv)?,
         ..PtySessionConfig::default()
     };
     if let Some(program) = body.get("program").and_then(JsonValue::as_str) {
@@ -716,14 +1134,22 @@ async fn create_terminal(
     }
 
     let key = TerminalKey::new(norm.clone(), tid.clone(), session_key.clone());
+    let resource_id = if body.get("terminal").is_some() {
+        terminal_resource_id(&key)
+    } else {
+        tid.clone()
+    };
     let session = state.terminals.launch(key, cfg)?;
 
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "id": tid,
+            "id": resource_id,
+            "type": "terminal",
+            "name": tid,
             "terminal_name": tid,
             "session_key": session_key,
+            "metadata": { "terminal_name": tid, "session_key": session_key, "running": session.is_alive() },
             "session_id": norm,
             "alive": session.is_alive(),
             "pid": session.pid(),
@@ -731,12 +1157,26 @@ async fn create_terminal(
     ))
 }
 
-async fn delete_terminal(
+async fn get_terminal(
     State(state): State<Arc<AppState>>,
     AxumPath((id, tid)): AxumPath<(String, String)>,
 ) -> ServerResult<Json<JsonValue>> {
     let norm = normalize_uuid(&id);
-    let key = TerminalKey::new(norm, tid.clone(), "default");
+    let key = find_terminal_key(&state, &id, &tid);
+    let entry = state
+        .terminals
+        .list_for_conversation(&norm)
+        .into_iter()
+        .find(|e| e.key == key)
+        .ok_or_else(|| ServerError::not_found(format!("terminal {tid} not found")))?;
+    Ok(Json(terminal_resource(&entry)))
+}
+
+async fn delete_terminal(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, tid)): AxumPath<(String, String)>,
+) -> ServerResult<Json<JsonValue>> {
+    let key = find_terminal_key(&state, &id, &tid);
     let closed = state.terminals.close(&key)?;
     if !closed {
         return Err(ServerError::not_found(format!("terminal {tid} not found")));
@@ -748,8 +1188,7 @@ async fn get_terminal_shell(
     State(state): State<Arc<AppState>>,
     AxumPath((id, tid)): AxumPath<(String, String)>,
 ) -> ServerResult<Json<JsonValue>> {
-    let norm = normalize_uuid(&id);
-    let key = TerminalKey::new(norm, tid.clone(), "default");
+    let key = find_terminal_key(&state, &id, &tid);
     let term = state
         .terminals
         .get(&key)
@@ -788,17 +1227,28 @@ async fn transfer_terminal(
 async fn ws_attach_terminal(
     State(state): State<Arc<AppState>>,
     AxumPath((id, tid)): AxumPath<(String, String)>,
+    Query(query): Query<TerminalAttachQuery>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
-    let norm = normalize_uuid(&id);
-    let key = TerminalKey::new(norm, tid.clone(), "default");
+    let key = find_terminal_key(&state, &id, &tid);
     if state.terminals.get(&key).is_none() {
         return Err(ServerError::not_found(format!("terminal {tid} not found")));
     }
-    Ok(ws.on_upgrade(move |socket| handle_terminal_ws(state, key, socket)))
+    Ok(ws.on_upgrade(move |socket| handle_terminal_ws(state, key, socket, query.read_only)))
 }
 
-async fn handle_terminal_ws(state: Arc<AppState>, key: TerminalKey, socket: WebSocket) {
+#[derive(Deserialize)]
+struct TerminalAttachQuery {
+    #[serde(default)]
+    read_only: bool,
+}
+
+async fn handle_terminal_ws(
+    state: Arc<AppState>,
+    key: TerminalKey,
+    socket: WebSocket,
+    read_only: bool,
+) {
     let Ok((scrollback, _end_offset, mut rx)) = state.terminals.attach(&key) else {
         return;
     };
@@ -826,6 +1276,8 @@ async fn handle_terminal_ws(state: Arc<AppState>, key: TerminalKey, socket: WebS
 
     while let Some(Ok(msg)) = receiver.next().await {
         match msg {
+            WsMessage::Close(_) => break,
+            _ if read_only => continue,
             WsMessage::Text(text) => {
                 if let Ok(val) = serde_json::from_str::<JsonValue>(&text)
                     && val.get("type").and_then(JsonValue::as_str) == Some("resize")
@@ -842,7 +1294,6 @@ async fn handle_terminal_ws(state: Arc<AppState>, key: TerminalKey, socket: WebS
             WsMessage::Binary(bytes) => {
                 let _ = state.terminals.write_input(&key, &bytes);
             }
-            WsMessage::Close(_) => break,
             _ => {}
         }
     }
@@ -969,7 +1420,11 @@ async fn get_runner_status(
         .get(&id)
         .cloned()
         .ok_or_else(|| ServerError::not_found(format!("runner {id} not found")))?;
-    Ok(Json(serde_json::to_value(runner)?))
+    let mut val = serde_json::to_value(&runner)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("online".to_string(), json!(runner.connected));
+    }
+    Ok(Json(val))
 }
 
 async fn mint_runner_token(
@@ -995,9 +1450,36 @@ async fn mint_runner_token(
     Json(json!({ "runner_id": id, "token": token }))
 }
 
+fn configured_harnesses(harnesses: &JsonValue) -> Option<serde_json::Map<String, JsonValue>> {
+    let entries = harnesses.as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("harness")?.as_str()?;
+                let availability = match entry.get("available")?.as_bool()? {
+                    true => json!(true),
+                    false => match entry["unavailable_reason"].as_str() {
+                        Some("binary_missing") => json!("binary-missing"),
+                        Some("needs_auth") => json!("needs-auth"),
+                        _ => json!(false),
+                    },
+                };
+                Some((id.to_owned(), availability))
+            })
+            .collect(),
+    )
+}
+
 fn row_to_host_json(
     r: &rh_db::rusqlite::Row<'_>,
-    harnesses: &serde_json::Value,
+    harnesses: &JsonValue,
+    local: &rh_runner::HostIdentity,
+    local_readiness: Option<&serde_json::Map<String, JsonValue>>,
 ) -> rh_db::rusqlite::Result<JsonValue> {
     let id_hex = rh_db::decode_uuid_ref(r.get_ref(0)?)?;
     let name: String = r.get(1)?;
@@ -1017,6 +1499,23 @@ fn row_to_host_json(
         .as_ref()
         .and_then(|v| v.get("version").and_then(JsonValue::as_str))
         .unwrap_or(rh_core::UPSTREAM_COMPAT_VERSION);
+    let is_local = id_hex == local.host_id || (user_id == "local" && name == local.name);
+    let readiness = if is_local {
+        local_readiness.cloned()
+    } else {
+        configured
+            .as_ref()
+            .and_then(JsonValue::as_object)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter(|(name, value)| {
+                        name.as_str() != "version" && (value.is_boolean() || value.is_string())
+                    })
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            })
+    };
     Ok(json!({
         "id": id_hex,
         "host_id": id_hex,
@@ -1028,19 +1527,24 @@ fn row_to_host_json(
         "last_seen": updated_at,
         "version": version,
         "capabilities": caps,
+        "configured_harnesses": readiness.filter(|entries| !entries.is_empty()),
         "harnesses": harnesses,
     }))
 }
 
 async fn list_hosts(State(state): State<Arc<AppState>>) -> ServerResult<Json<JsonValue>> {
     let harnesses_json = state.cached_or_trigger_harnesses().await;
+    let local = state.host_daemon.read().await.identity().clone();
+    let readiness = configured_harnesses(&harnesses_json);
     let rows = state.db.with_read_tx("list_hosts", |conn| {
         let mut stmt = conn.prepare(
             "SELECT host_id, name, user_id, status, created_at, updated_at, configured_harnesses
              FROM hosts WHERE deleted_at IS NULL ORDER BY created_at DESC",
         )?;
         let items = stmt
-            .query_map([], |r| row_to_host_json(r, &harnesses_json))?
+            .query_map([], |r| {
+                row_to_host_json(r, &harnesses_json, &local, readiness.as_ref())
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
     })?;
@@ -1053,12 +1557,14 @@ async fn get_host(
 ) -> ServerResult<Json<JsonValue>> {
     let id_bytes = uuid_to_bytes(&id)?;
     let harnesses_json = state.cached_or_trigger_harnesses().await;
+    let local = state.host_daemon.read().await.identity().clone();
+    let readiness = configured_harnesses(&harnesses_json);
     let host = state.db.with_read_tx("get_host", |conn| {
         conn.query_row(
             "SELECT host_id, name, user_id, status, created_at, updated_at, configured_harnesses
              FROM hosts WHERE host_id = ?1 AND deleted_at IS NULL",
             rusqlite::params![id_bytes.as_slice()],
-            |r| row_to_host_json(r, &harnesses_json),
+            |r| row_to_host_json(r, &harnesses_json, &local, readiness.as_ref()),
         )
         .map_err(|_| rh_db::DbError::NotFound(format!("host {id} not found")))
     })?;
@@ -1167,10 +1673,18 @@ async fn host_clone_repository(
 
 async fn host_refresh_harnesses(
     State(state): State<Arc<AppState>>,
-    AxumPath(_id): AxumPath<String>,
-) -> Json<JsonValue> {
+    AxumPath(id): AxumPath<String>,
+) -> ServerResult<Json<JsonValue>> {
+    let local = state.host_daemon.read().await.identity().clone();
+    if normalize_uuid(&id) != local.host_id {
+        return Err(ServerError::not_found("local host not found"));
+    }
     let readiness = state.refresh_harnesses().await;
-    Json(json!({ "harnesses": readiness }))
+    Ok(Json(json!({
+        "harnesses": readiness,
+        "configured_harnesses": configured_harnesses(&readiness).unwrap_or_default(),
+        "gateway_inference": null,
+    })))
 }
 
 async fn host_harness_login(AxumPath((_id, h)): AxumPath<(String, String)>) -> Json<JsonValue> {
@@ -1196,6 +1710,44 @@ async fn host_harness_login_cancel(
     Json(json!({
         "harness": canonicalize_harness(Some(&h)).unwrap_or(h),
         "cancelled": true,
+    }))
+}
+
+async fn host_harness_model_options(
+    AxumPath((_id, h)): AxumPath<(String, String)>,
+) -> Json<JsonValue> {
+    let canonical = canonicalize_harness(Some(&h)).unwrap_or_else(|| h.clone());
+    let models: Vec<JsonValue> = match canonical.as_str() {
+        "codex-native" | "codex" => vec![
+            json!({"id": "gpt-5.4", "label": "GPT-5.4", "default": true}),
+            json!({"id": "gpt-5.4-mini", "label": "GPT-5.4 Mini"}),
+            json!({"id": "gpt-5.3-codex", "label": "GPT-5.3 Codex"}),
+        ],
+        "antigravity-native" | "antigravity" => vec![
+            json!({"id": "gemini-3.1-pro-high", "label": "Gemini 3.1 Pro (High)", "default": true}),
+            json!({"id": "gemini-3.1-pro-low", "label": "Gemini 3.1 Pro (Low)"}),
+            json!({"id": "gemini-3-flash", "label": "Gemini 3 Flash"}),
+        ],
+        "opencode-native" | "opencode" => vec![
+            json!({"id": "opencode/big-pickle", "label": "Big Pickle", "default": true}),
+            json!({"id": "opencode/minimax-m2.5-free", "label": "MiniMax M2.5 Free"}),
+            json!({"id": "opencode/nemotron-3-super-free", "label": "Nemotron 3 Super Free"}),
+        ],
+        "claude-native" | "claude-sdk" | "claude" => vec![
+            json!({"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "default": true}),
+            json!({"id": "claude-opus-4-6", "label": "Claude Opus 4.6"}),
+            json!({"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5"}),
+        ],
+        "copilot" | "acp:github-copilot-cli" => vec![
+            json!({"id": "gpt-5.4", "label": "GPT-5.4", "default": true}),
+            json!({"id": "claude-sonnet-4.6", "label": "Claude Sonnet 4.6"}),
+        ],
+        _ => vec![],
+    };
+    Json(json!({
+        "status": "ok",
+        "harness": canonical,
+        "models": models,
     }))
 }
 
@@ -1246,13 +1798,15 @@ async fn host_detected_credentials(
 async fn host_worktrees(
     AxumPath(_id): AxumPath<String>,
     Query(query): Query<FsPathQuery>,
-) -> Json<JsonValue> {
-    if let Some(ref repo) = query.path
-        && let Ok(list) = git_worktree_list(repo).await
-    {
-        return Json(json!({ "worktrees": list }));
-    }
-    Json(json!({ "worktrees": [] }))
+) -> ServerResult<Json<JsonValue>> {
+    let path = query
+        .path
+        .filter(|path| !path.trim().is_empty() && !path.contains('\0'))
+        .ok_or_else(|| ServerError::bad_request("invalid worktree path"))?;
+    let worktrees = git_worktree_list(&path)
+        .await
+        .map_err(|error| ServerError::bad_request(error.to_string()))?;
+    Ok(Json(json!({ "object": "list", "data": worktrees })))
 }
 
 async fn host_startup(
@@ -1299,6 +1853,7 @@ async fn list_harnesses(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
         .map(|e| {
             json!({
                 "id": e.id,
+                "label": e.display_name,
                 "display_name": e.display_name,
                 "category": e.category,
                 "binary": e.binary,
@@ -1307,7 +1862,10 @@ async fn list_harnesses(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
             })
         })
         .collect();
-    Json(json!({ "harnesses": entries }))
+    Json(json!({
+        "data": entries,
+        "setup_steps": {},
+    }))
 }
 
 async fn list_skills(State(state): State<Arc<AppState>>) -> Json<JsonValue> {

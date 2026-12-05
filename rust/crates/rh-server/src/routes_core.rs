@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use rh_core::{
     AgentSpec, UPSTREAM_COMPAT_VERSION, brand_metadata, parse_agent_bundle, validate_agent_spec,
 };
@@ -104,7 +104,11 @@ pub fn core_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
                 .patch(patch_conversation)
                 .delete(delete_conversation),
         )
-        .route("/v1/conversations/{id}/items", get(list_conversation_items));
+        .route("/v1/conversations/{id}/items", get(list_conversation_items))
+        .route("/v1", any(missing_api_route))
+        .route("/v1/{*path}", any(missing_api_route))
+        .route("/api", any(missing_api_route))
+        .route("/api/{*path}", any(missing_api_route));
 
     if let Some(ref web_dir) = state.config.web_ui_dir
         && web_dir.join("index.html").is_file()
@@ -120,6 +124,10 @@ pub fn core_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             .fallback(get(root_spa_or_fallback));
     }
     router
+}
+
+async fn missing_api_route() -> ServerError {
+    ServerError::not_found("API route not found")
 }
 
 pub(crate) async fn root_spa_or_fallback(State(state): State<Arc<AppState>>) -> Response {
@@ -284,6 +292,13 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
         "smart_routing_enabled": false,
         "smart_routing_sources": { "external": false, "oss": false },
         "features": {
+            "automations_v2": state.config.scheduler_enabled,
+            "codex_plan_at_launch": true,
+            "grid_sessions_display_ui": true,
+            "project_kanban": true,
+            "project_repository_creation": true,
+            "session_orchestration": true,
+            "sidebar_grouping_ui": true,
             "harness_install": true,
             "gadgets": true,
             "workflows": true,
@@ -326,6 +341,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
         "gadget_shared_listing": true,
         "gadget_shared_list": false,
         "session_title_instructions": true,
+        "comment_anchor_metadata": true,
         "admin_view": false,
         "filesystem_attachments": {
             "extensions": [],
@@ -353,6 +369,13 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
             "app_name": meta.product_name,
             "server_name": meta.product_name,
             "product_slug": meta.product_slug,
+            "heading": meta.product_name,
+            "powered_by": meta.product_name,
+            "logos": {
+                "favicon": format!("{base_path}/v1/branding/logo/favicon"),
+                "loading": format!("{base_path}/v1/branding/logo/dark"),
+                "main": format!("{base_path}/v1/branding/logo/light"),
+            },
         },
         "picker": {},
     }))
@@ -441,6 +464,39 @@ pub(crate) fn agent_to_json(agent: &Agent) -> JsonValue {
         "created_by": agent.created_by,
         "session_id": agent.session_id,
     })
+}
+
+fn infer_builtin_harness(agent_name: &str) -> Option<&'static str> {
+    match agent_name {
+        "antigravity-native-ui" => Some("antigravity-native"),
+        "claude-code-native-ui" => Some("claude-native"),
+        "codex-native-ui" => Some("codex-native"),
+        "opencode-native-ui" => Some("opencode-native"),
+        "pi-native-ui" => Some("pi-native"),
+        "cursor-native-ui" => Some("cursor-native"),
+        "kiro-native-ui" => Some("kiro-native"),
+        "goose-native-ui" => Some("goose-native"),
+        "qwen-native-ui" => Some("qwen-native"),
+        "kimi-native-ui" => Some("kimi-native"),
+        "devin-native-ui" => Some("devin-native"),
+        "hermes-native-ui" => Some("hermes-native"),
+        "copilot" => Some("copilot"),
+        "grok" => Some("grok"),
+        "jcode" => Some("jcode"),
+        _ => None,
+    }
+}
+
+fn agent_catalog_entry(artifact_dir: &Path, agent: &Agent) -> JsonValue {
+    let mut entry = agent_to_json(agent);
+    let harness = crate::live_runner::load_agent_bundle(artifact_dir, agent)
+        .and_then(|bundle| bundle.primary.harness)
+        .or_else(|| infer_builtin_harness(&agent.name).map(str::to_string));
+    entry["harness"] = json!(harness);
+    entry["builtin"] = json!(
+        agent.session_id.is_none() && agent.id == crate::state::builtin_agent_id(&agent.name)
+    );
+    entry
 }
 
 /// Safely validate and extract a `.tar.gz` or `.tar` agent bundle into `dest_dir`,
@@ -710,7 +766,15 @@ async fn list_agents(
             )?
         }
     };
-    let data: Vec<JsonValue> = page.data.iter().map(agent_to_json).collect();
+    let artifact_dir = state.artifact_dir.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        page.data
+            .iter()
+            .map(|agent| agent_catalog_entry(&artifact_dir, agent))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(std::io::Error::other)?;
     Ok(Json(json!({
         "object": "list",
         "data": data,
@@ -728,7 +792,11 @@ async fn get_agent(
         .agents()
         .get(&id)?
         .ok_or_else(|| ServerError::not_found(format!("agent {id} not found")))?;
-    Ok(Json(agent_to_json(&agent)))
+    let artifact_dir = state.artifact_dir.clone();
+    let entry = tokio::task::spawn_blocking(move || agent_catalog_entry(&artifact_dir, &agent))
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(Json(entry))
 }
 
 async fn patch_agent(

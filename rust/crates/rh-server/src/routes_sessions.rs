@@ -15,10 +15,10 @@ use axum::routing::{get, patch, post, put};
 use futures::stream::{self, Stream};
 use rh_core::{Phase, SharePolicy};
 use rh_db::{
-    Conversation, ConversationSortBy, CreateAgentParams, CreateConversationParams, FieldUpdate,
-    ListConversationsParams, LiveStateUpdate, NewConversationItem, SortOrder,
-    UpdateConversationParams, generate_uuid_hex, normalize_uuid, now_epoch, rusqlite,
-    search as db_search, uuid_to_bytes,
+    Conversation, ConversationItem, ConversationSortBy, CreateAgentParams,
+    CreateConversationParams, DEFAULT_WORKSPACE_ID, DbError, FieldUpdate, ListConversationsParams,
+    LiveStateUpdate, NewConversationItem, SortOrder, UpdateConversationParams, generate_uuid_hex,
+    normalize_uuid, now_epoch, rusqlite, search as db_search, uuid_to_bytes,
 };
 use rh_policy::{EvaluationContext, PolicyDecision, PolicyEngine};
 use rh_runner::{ChildSessionStatus, SubagentMessageKind, SubagentSpawnSpec, validate_branch_name};
@@ -32,7 +32,7 @@ use tokio::sync::broadcast;
 
 use crate::error::{ServerError, ServerResult};
 use crate::routes_core::{
-    ItemsQuery, compute_session_liveness, extract_and_validate_bundle, item_to_json,
+    ItemsQuery, ListQuery, compute_session_liveness, extract_and_validate_bundle, item_to_json,
     parse_sort_order,
 };
 use crate::state::{AppState, ElicitationVerdict, PendingElicitation, PendingInputEntry, SseFrame};
@@ -70,6 +70,10 @@ pub fn session_routes() -> Router<Arc<AppState>> {
         .route("/v1/sessions/{id}/agent", get(get_session_agent))
         .route("/v1/sessions/{id}/agent_costs", get(get_agent_costs))
         .route("/v1/sessions/{id}/child_sessions", get(list_child_sessions))
+        .route(
+            "/v1/sessions/{id}/pull-requests",
+            get(list_session_pull_requests),
+        )
         .route("/v1/sessions/{id}/side_chats", get(list_side_chats))
         .route(
             "/v1/sessions/{id}/labels",
@@ -201,6 +205,11 @@ async fn session_to_response(
     obj.insert("harness_override".to_string(), json!(conv.harness_override));
     obj.insert("labels".to_string(), json!(conv.labels));
     obj.insert("archived".to_string(), json!(conv.archived));
+    // The SDK uses the session field to resolve the active conversation's root.
+    obj.insert(
+        "parent_session_id".to_string(),
+        json!(conv.parent_conversation_id),
+    );
     obj.insert(
         "parent_conversation_id".to_string(),
         json!(conv.parent_conversation_id),
@@ -585,6 +594,11 @@ async fn list_sessions(
             order,
             sort_by,
             search_query: query.search_query,
+            accessible_by: if shared_only {
+                Some("local".to_string())
+            } else {
+                None
+            },
             shared_only,
             include_archived,
             archived_only,
@@ -608,6 +622,7 @@ async fn list_sessions(
         "first_id": page.first_id,
         "last_id": page.last_id,
         "has_more": page.has_more,
+        "page_boundary": JsonValue::Null,
     })))
 }
 
@@ -1074,16 +1089,40 @@ async fn create_orchestrated_session(
 async fn list_session_projects(
     State(state): State<Arc<AppState>>,
 ) -> ServerResult<Json<JsonValue>> {
-    let projects = state.db.with_read_tx("list_session_projects", |conn| {
+    let mut projects = BTreeMap::new();
+    for project in crate::routes_platform::project_records(&state)? {
+        if let Some(name) = project["name"].as_str() {
+            projects.entry(name.to_owned()).or_insert_with(|| {
+                json!({
+                    "id": project["id"],
+                    "name": name,
+                    "icon": project["config"]["icon"].as_str(),
+                    "muted": project["config"]["muted"].as_bool().unwrap_or(false),
+                })
+            });
+        }
+    }
+
+    let legacy_names = state.db.with_read_tx("list_session_projects", |conn| {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT workspace FROM omnigent_conversation_metadata WHERE workspace IS NOT NULL ORDER BY workspace ASC",
+            "SELECT DISTINCT labels.value
+             FROM conversation_labels AS labels
+             JOIN conversations AS sessions
+               ON sessions.workspace_id = labels.workspace_id AND sessions.id = labels.conversation_id
+             WHERE labels.workspace_id = ?1 AND labels.key = 'omni_project' AND sessions.archived = 0",
         )?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map([DEFAULT_WORKSPACE_ID], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     })?;
-    Ok(Json(json!({ "projects": projects })))
+    for name in legacy_names {
+        projects
+            .entry(name.clone())
+            .or_insert_with(|| json!({ "id": null, "name": name, "icon": null, "muted": false }));
+    }
+
+    Ok(Json(json!(projects.into_values().collect::<Vec<_>>())))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1260,24 +1299,190 @@ async fn get_agent_costs(
 async fn list_child_sessions(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<ListQuery>,
 ) -> ServerResult<Json<JsonValue>> {
+    if state.conversations().get_conversation(&id)?.is_none() {
+        return Err(ServerError::not_found(format!("session {id} not found")));
+    }
     let page = state
         .conversations()
         .list_conversations(ListConversationsParams {
-            limit: 100,
-            kind: None,
+            limit: query.limit.unwrap_or(100).clamp(1, 1000),
+            after: query.after,
+            before: query.before,
+            order: parse_sort_order(query.order.as_deref())?,
+            kind: Some("sub_agent".to_owned()),
             parent_conversation_id: Some(id.clone()),
             include_archived: true,
             ..Default::default()
+        })
+        .map_err(|error| match error {
+            DbError::StaleCursor(cursor) => ServerError::with_code(
+                rh_core::ErrorCode::StaleCursor,
+                format!("child-session cursor {cursor} is stale"),
+            ),
+            other => other.into(),
         })?;
+    let ids = page
+        .data
+        .iter()
+        .map(|child| child.id.as_str())
+        .collect::<Vec<_>>();
+    let previews = state
+        .conversations()
+        .latest_messages_for_conversations(&ids, 10)?;
     let mut data = Vec::with_capacity(page.data.len());
     for conv in &page.data {
-        data.push(session_to_response(&state, conv, false, true, false).await?);
+        let mut row = session_to_response(&state, conv, false, true, false).await?;
+        let pending = row["pending_elicitations"].as_array().map_or(0, Vec::len);
+        let summary = child_session_summary(
+            conv,
+            conv.live_status.as_deref(),
+            pending,
+            previews
+                .get(&conv.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        if let JsonValue::Object(fields) = summary
+            && let JsonValue::Object(existing) = &mut row
+        {
+            existing.extend(fields);
+        }
+        data.push(row);
     }
     Ok(Json(json!({
         "object": "list",
         "data": data,
+        "first_id": page.first_id,
+        "last_id": page.last_id,
+        "has_more": page.has_more,
     })))
+}
+
+fn child_session_summary(
+    conv: &Conversation,
+    live_status: Option<&str>,
+    pending_count: usize,
+    messages: &[ConversationItem],
+) -> JsonValue {
+    let (busy, task_status) = match live_status {
+        Some("running" | "waiting") => (true, Some("in_progress")),
+        Some("idle") => (false, Some("completed")),
+        Some("failed") => (false, Some("failed")),
+        _ => (false, None),
+    };
+    let label = |key| conv.labels.get(key).filter(|value| !value.is_empty());
+    let last_error = label("omnigent.last_task_error_code")
+        .zip(label("omnigent.last_task_error_message"))
+        .map(|(code, message)| json!({ "code": code, "message": message }));
+    let (tool, session_name) = if let Some(title) = conv.title.as_deref() {
+        let parsed = title.strip_prefix("ui:").unwrap_or(title);
+        parsed
+            .split_once(':')
+            .map_or((Some(title), None), |(agent, name)| {
+                (Some(agent), Some(name))
+            })
+    } else {
+        (conv.sub_agent_name.as_deref(), None)
+    };
+    let decision = label("omnigent.routing.decision_id");
+    json!({
+        "object": "child_session",
+        "id": conv.id,
+        "parent_session_id": conv.parent_conversation_id,
+        "title": conv.title,
+        "labels": conv.labels,
+        "tool": tool,
+        "session_name": session_name,
+        "task_summary": conv.task_summary,
+        "busy": busy,
+        "current_task_status": if last_error.is_some() { Some("failed") } else { task_status },
+        "last_task_error": last_error,
+        "last_message_preview": child_message_preview(messages),
+        "pending_elicitations_count": pending_count,
+        "routing_decision_id": decision,
+        "routed_model": decision.and(conv.model_override.as_ref()),
+    })
+}
+
+/// Mirror a child's lifecycle edge onto its parent's Agents panel stream.
+pub(crate) async fn publish_child_session_update(
+    state: &AppState,
+    child_id: &str,
+    status: Option<&str>,
+) {
+    let store = state.conversations();
+    let Ok(Some(conv)) = store.get_conversation(child_id) else {
+        return;
+    };
+    let Some(parent) = conv.parent_conversation_id.as_deref() else {
+        return;
+    };
+    let messages = match store.latest_messages_for_conversations(&[&conv.id], 10) {
+        Ok(messages) => messages,
+        Err(error) => {
+            tracing::warn!(%error, "could not read child session preview for live update");
+            Default::default()
+        }
+    };
+    let pending_count = state
+        .elicitations
+        .read()
+        .await
+        .values()
+        .filter(|entry| entry.session_id == conv.id && entry.resolved.is_none())
+        .count();
+    let summary = child_session_summary(
+        &conv,
+        status.or(conv.live_status.as_deref()),
+        pending_count,
+        messages
+            .get(&conv.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
+    state
+        .publish_sse(
+            parent,
+            SseFrame {
+                event_name: Some("session.child_session.updated".to_owned()),
+                payload: json!({
+                    "type": "session.child_session.updated",
+                    "conversation_id": parent,
+                    "child_session_id": conv.id,
+                    "child": summary,
+                }),
+                terminal: false,
+            },
+        )
+        .await;
+}
+
+fn child_message_preview(items: &[ConversationItem]) -> Option<String> {
+    const PREVIEW_LIMIT: usize = 150;
+    items.iter().find_map(|item| {
+        if item.data["is_meta"].as_bool().unwrap_or(false) {
+            return None;
+        }
+        let text = item.data["content"]
+            .as_array()?
+            .iter()
+            .filter(|block| matches!(block["type"].as_str(), Some("input_text" | "output_text")))
+            .filter_map(|block| block["text"].as_str())
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            return None;
+        }
+        if let Some((end, _)) = text.char_indices().nth(PREVIEW_LIMIT) {
+            let mut preview = text[..end].trim_end().to_owned();
+            preview.push('…');
+            return Some(preview);
+        }
+        Some(text)
+    })
 }
 
 async fn list_side_chats(
@@ -1512,6 +1717,11 @@ async fn ingest_single_event(
             Ok(json!({ "queued": true, "item_id": first.id }))
         }
         "external_conversation_item" => {
+            let data = if data.is_null() {
+                ev.get("item").unwrap_or(&JsonValue::Null)
+            } else {
+                &data
+            };
             let item_type = data
                 .get("type")
                 .and_then(JsonValue::as_str)
@@ -1609,8 +1819,10 @@ async fn ingest_single_event(
                     },
                 )
                 .await;
+            publish_child_session_update(state, &conv.id, Some(status)).await;
             Ok(json!({ "queued": false }))
         }
+        "retry_session" => crate::live_runner::recover_native_terminal(state, conv).await,
         "interrupt" => {
             let _ = state.live_runner.cancel(&conv.id).await;
             let _ = state
@@ -1646,6 +1858,7 @@ async fn ingest_single_event(
                     },
                 )
                 .await;
+            publish_child_session_update(state, &conv.id, Some("idle")).await;
             Ok(json!({ "queued": false }))
         }
         "stop_session" => {
@@ -1672,6 +1885,7 @@ async fn ingest_single_event(
                     },
                 )
                 .await;
+            publish_child_session_update(state, &conv.id, Some("idle")).await;
             Ok(json!({ "queued": false }))
         }
         "compact" => {
@@ -1762,6 +1976,7 @@ async fn ingest_single_event(
                     },
                 )
                 .await;
+            publish_child_session_update(state, &conv.id, None).await;
             Ok(json!({ "queued": false, "elicitation_id": elicitation_id }))
         }
         "external_background_work" => {
@@ -1800,21 +2015,8 @@ async fn ingest_single_event(
                         data.clone(),
                     )
                     .await;
-                state
-                    .publish_sse(
-                        parent_id,
-                        SseFrame {
-                            event_name: Some("session.child_session.updated".to_string()),
-                            payload: json!({
-                                "type": "session.child_session.updated",
-                                "child_conversation_id": conv.id,
-                                "status": "idle",
-                            }),
-                            terminal: false,
-                        },
-                    )
-                    .await;
             }
+            publish_child_session_update(state, &conv.id, Some("idle")).await;
             Ok(json!({ "queued": false }))
         }
         "external_session_usage" => {
@@ -1986,10 +2188,11 @@ async fn stream_session(
                     Ok(frame) => {
                         let json_str = serde_json::to_string(&frame.payload)
                             .unwrap_or_else(|_| "{}".to_string());
-                        let mut ev = Event::default().data(json_str);
-                        if let Some(name) = frame.event_name {
-                            ev = ev.event(name);
-                        }
+                        let ev = match frame.event_name {
+                            // The web stream parser dispatches from the data line.
+                            Some(name) => Event::default().event(name).data(json_str),
+                            None => Event::default().data(json_str),
+                        };
                         let next = if frame.terminal {
                             StreamState::EmitDone
                         } else {
@@ -2112,6 +2315,7 @@ async fn resolve_elicitation(
         )
         .await;
 
+    publish_child_session_update(&state, &norm, None).await;
     Ok((StatusCode::ACCEPTED, Json(json!({ "queued": false }))))
 }
 
@@ -2300,6 +2504,20 @@ fn extract_prompt_text(data: &JsonValue) -> String {
     String::new()
 }
 
+async fn list_session_pull_requests(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ServerResult<Json<JsonValue>> {
+    if state.conversations().get_conversation(&id)?.is_none() {
+        return Err(ServerError::not_found(format!("session {id} not found")));
+    }
+    Ok(Json(json!({
+        "object": "list",
+        "data": [],
+        "has_more": false,
+    })))
+}
+
 async fn get_session_agent(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -2328,8 +2546,11 @@ async fn get_session_agent(
             })
         });
     Ok(Json(json!({
+        "id": agent.id,
         "agent_id": agent.id,
         "name": agent.name,
+        "description": agent.description,
+        "harness": crate::live_runner::resolve_effective_harness(&conv, loaded.as_ref()),
         "sub_agent_name": conv.sub_agent_name,
         "config": config_json,
     })))

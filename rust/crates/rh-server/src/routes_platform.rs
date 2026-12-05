@@ -13,15 +13,16 @@ use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
 use rh_db::{
     CreateConversationParams, CreatePolicyParams, CreateScheduledTaskParams,
-    CreateScheduledTaskRunParams, DEFAULT_WORKSPACE_ID, NewConversationItem, decode_opt_uuid_ref,
-    decode_sqlite_value, decode_uuid_ref, encode as compress_encode, generate_uuid_hex,
-    normalize_uuid, now_epoch, rusqlite, uuid_to_bytes,
+    CreateScheduledTaskRunParams, DEFAULT_WORKSPACE_ID, DbError, NewConversationItem, SortOrder,
+    decode_opt_uuid_ref, decode_sqlite_value, decode_uuid_ref, encode as compress_encode,
+    generate_uuid_hex, normalize_uuid, now_epoch, rusqlite, uuid_to_bytes,
 };
 use rh_policy::DevicePollOutcome;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
 use crate::error::{ServerError, ServerResult};
+use crate::routes_core::parse_sort_order;
 use crate::state::{AppState, BrowserActionRecord, GadgetRecord, McpRegistryEntry};
 
 /// Register platform, governance, scheduling, auth, and integration routes.
@@ -29,6 +30,10 @@ pub fn platform_routes() -> Router<Arc<AppState>> {
     Router::new()
         // Projects
         .route("/v1/projects", get(list_projects).post(create_project))
+        .route(
+            "/v1/projects/order",
+            get(get_project_order).put(put_project_order),
+        )
         .route(
             "/v1/projects/{id}",
             get(get_project).patch(patch_project).delete(delete_project),
@@ -51,10 +56,17 @@ pub fn platform_routes() -> Router<Arc<AppState>> {
             delete(delete_session_permission),
         )
         .route("/v1/sessions/{id}/owner", get(get_session_owner))
-        .route("/v1/sessions/{id}/journal", get(get_session_journal))
-        .route("/v1/sharing", get(get_sharing_settings))
+        .route(
+            "/v1/sessions/{id}/journal",
+            get(get_session_journal).post(post_session_journal),
+        )
+        .route(
+            "/v1/sharing",
+            get(get_sharing_settings).put(put_sharing_settings),
+        )
         // Inbox
         .route("/v1/inbox/items", get(list_inbox_items))
+        .route("/v1/inbox/items/mark-read", post(mark_inbox_read_batch))
         .route("/v1/inbox/items/mark-all-read", post(mark_all_inbox_read))
         .route(
             "/v1/inbox/items/{id}",
@@ -95,6 +107,11 @@ pub fn platform_routes() -> Router<Arc<AppState>> {
             get(list_scheduled_tasks).post(create_scheduled_task),
         )
         .route(
+            "/v1/scheduled-tasks/default-timezone",
+            axum::routing::put(put_scheduled_tasks_default_timezone),
+        )
+        .route("/v1/scheduled-tasks/inbox", get(list_scheduled_tasks_inbox))
+        .route(
             "/v1/scheduled-tasks/failures",
             get(list_scheduled_task_failures),
         )
@@ -114,7 +131,10 @@ pub fn platform_routes() -> Router<Arc<AppState>> {
             "/v1/policies",
             get(list_default_policies).post(create_default_policy),
         )
-        .route("/v1/policies/{pid}", get(get_policy).delete(delete_policy))
+        .route(
+            "/v1/policies/{pid}",
+            get(get_policy).patch(patch_policy).delete(delete_policy),
+        )
         .route(
             "/v1/sessions/{id}/policies",
             get(list_session_policies).post(create_session_policy),
@@ -130,6 +150,11 @@ pub fn platform_routes() -> Router<Arc<AppState>> {
             get(list_mcp_registry).post(register_mcp_entry),
         )
         .route(
+            "/v1/mcp/servers",
+            get(list_mcp_registry).post(register_mcp_entry),
+        )
+        .route("/v1/mcp-registry/services", get(list_mcp_registry_services))
+        .route(
             "/v1/mcp/gateway",
             get(mcp_gateway_status).post(mcp_gateway_call),
         )
@@ -143,6 +168,8 @@ pub fn platform_routes() -> Router<Arc<AppState>> {
         )
         // Gadgets
         .route("/v1/gadgets", get(list_gadgets).post(create_gadget))
+        .route("/v1/gadgets/shelf", get(list_gadgets_shelf))
+        .route("/v1/gadgets/sessions/{id}", get(list_session_gadgets))
         .route(
             "/v1/gadgets/{id}",
             get(get_gadget).patch(patch_gadget).delete(delete_gadget),
@@ -187,7 +214,13 @@ pub fn platform_routes() -> Router<Arc<AppState>> {
 // ── Projects ──────────────────────────────────────────────────────────────────
 
 async fn list_projects(State(state): State<Arc<AppState>>) -> ServerResult<Json<JsonValue>> {
-    let items = state.db.with_read_tx("list_projects", |conn| {
+    Ok(Json(
+        json!({ "object": "list", "data": project_records(&state)? }),
+    ))
+}
+
+pub(crate) fn project_records(state: &AppState) -> ServerResult<Vec<JsonValue>> {
+    Ok(state.db.with_read_tx("list_projects", |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, name, user_id, created_at, updated_at, config
              FROM projects WHERE workspace_id = ?1 ORDER BY created_at DESC",
@@ -206,6 +239,7 @@ async fn list_projects(State(state): State<Arc<AppState>>) -> ServerResult<Json<
                     .unwrap_or_else(|| json!({}));
                 Ok(json!({
                     "id": id,
+                    "object": "project",
                     "name": name,
                     "user_id": user_id,
                     "created_at": created_at,
@@ -215,8 +249,7 @@ async fn list_projects(State(state): State<Arc<AppState>>) -> ServerResult<Json<
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
-    })?;
-    Ok(Json(json!({ "object": "list", "data": items })))
+    })?)
 }
 
 async fn create_project(
@@ -255,6 +288,7 @@ async fn create_project(
         StatusCode::CREATED,
         Json(json!({
             "id": id,
+            "object": "project",
             "name": name,
             "user_id": "local",
             "created_at": now,
@@ -287,6 +321,7 @@ async fn get_project(
                     .unwrap_or_else(|| json!({}));
                 Ok(json!({
                     "id": pid,
+                    "object": "project",
                     "name": name,
                     "user_id": user_id,
                     "created_at": created_at,
@@ -597,29 +632,115 @@ async fn get_session_owner(
     Ok(Json(json!({ "owner": "local" })))
 }
 
+#[derive(Deserialize)]
+struct JournalQuery {
+    limit: Option<usize>,
+    order: Option<String>,
+    after: Option<String>,
+    before: Option<String>,
+    kind: Option<String>,
+    step: Option<String>,
+}
+
+// Matches the stored codes in omnigent/db/enum_codecs.py.
+const JOURNAL_KINDS: [(i64, &str); 6] = [
+    (1, "status"),
+    (2, "note"),
+    (3, "dispatch"),
+    (4, "dispatch_result"),
+    (5, "plan"),
+    (6, "plan_status"),
+];
+
 async fn get_session_journal(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<JournalQuery>,
 ) -> ServerResult<Json<JsonValue>> {
     let conv_bytes = uuid_to_bytes(&id)?;
-    let entries = state.db.with_read_tx("get_session_journal", |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, position, created_at, kind, step, content
+    if state.conversations().get_conversation(&id)?.is_none() {
+        return Err(ServerError::not_found(format!("session {id} not found")));
+    }
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=1000).contains(&limit) {
+        return Err(ServerError::bad_request("limit must be between 1 and 1000"));
+    }
+    let order = parse_sort_order(query.order.as_deref().or(Some("asc")))?;
+    let kind = query
+        .kind
+        .as_deref()
+        .map(|name| {
+            JOURNAL_KINDS
+                .iter()
+                .find(|(_, value)| *value == name)
+                .map(|(code, _)| *code)
+                .ok_or_else(|| ServerError::bad_request("invalid journal kind"))
+        })
+        .transpose()?;
+    let step = query.step.as_deref().map(str::trim);
+    if let Some(step) = step
+        && (step.is_empty()
+            || step.len() > 64
+            || !step.bytes().enumerate().all(|(index, byte)| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || (index > 0 && matches!(byte, b'-' | b'_'))
+            }))
+    {
+        return Err(ServerError::bad_request("invalid journal step ID"));
+    }
+    let cursor_id = |cursor: Option<&str>| cursor.map(uuid_to_bytes).transpose();
+    let after_id = cursor_id(query.after.as_deref())?;
+    let before_id = cursor_id(query.before.as_deref())?;
+    let (direction, after_operator, before_operator) = match order {
+        SortOrder::Asc => ("ASC", ">", "<"),
+        SortOrder::Desc => ("DESC", "<", ">"),
+    };
+    let mut entries = state.db.with_read_tx("get_session_journal", |conn| {
+        let cursor_position = |cursor: Option<[u8; 16]>, raw: Option<&str>| {
+            use rusqlite::OptionalExtension;
+            cursor.map(|cursor| {
+                conn.query_row(
+                    "SELECT position FROM session_journal_entries
+                     WHERE workspace_id = ?1 AND conversation_id = ?2 AND id = ?3
+                     ORDER BY position LIMIT 1",
+                    rusqlite::params![DEFAULT_WORKSPACE_ID, conv_bytes.as_slice(), cursor.as_slice()],
+                    |row| row.get::<_, i64>(0),
+                ).optional()?.ok_or_else(|| DbError::StaleCursor(raw.unwrap_or_default().into()))
+            }).transpose()
+        };
+        let after = cursor_position(after_id, query.after.as_deref())?;
+        let before = cursor_position(before_id, query.before.as_deref())?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, position, created_at, kind, step, content, scheduled_task_run_id, workflow_id
              FROM session_journal_entries
              WHERE workspace_id = ?1 AND conversation_id = ?2
-             ORDER BY position ASC",
-        )?;
+               AND (?3 IS NULL OR kind = ?3)
+               AND (?4 IS NULL OR step = ?4)
+               AND (?5 IS NULL OR position {after_operator} ?5)
+               AND (?6 IS NULL OR position {before_operator} ?6)
+             ORDER BY position {direction} LIMIT ?7"
+        ))?;
         let rows = stmt
             .query_map(
-                rusqlite::params![DEFAULT_WORKSPACE_ID, conv_bytes.as_slice()],
+                rusqlite::params![DEFAULT_WORKSPACE_ID, conv_bytes.as_slice(), kind, step, after, before, limit + 1],
                 |r| {
                     let eid = decode_uuid_ref(r.get_ref(0)?)?;
                     let pos: i64 = r.get(1)?;
                     let created_at: i64 = r.get(2)?;
-                    let kind: i64 = r.get(3)?;
+                    let code: i64 = r.get(3)?;
+                    let kind = JOURNAL_KINDS.iter().find(|(stored, _)| *stored == code)
+                        .map(|(_, name)| *name)
+                        .ok_or(rusqlite::Error::IntegralValueOutOfRange(3, code))?;
                     let step: Option<String> = r.get(4)?;
-                    let content =
-                        decode_sqlite_value(r.get_ref(5)?, None, None)?.unwrap_or_default();
+                    let raw_content = decode_sqlite_value(r.get_ref(5)?, None, None)?;
+                    let content: serde_json::Map<String, JsonValue> = serde_json::from_str(
+                        raw_content.as_deref().unwrap_or("{}")
+                    ).map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+                        5, rusqlite::types::Type::Blob, Box::new(error)
+                    ))?;
+                    let omnigent = matches!(kind, "dispatch" | "dispatch_result" | "plan_status")
+                        || (kind == "plan" && content.get("source").and_then(JsonValue::as_str) == Some("workflow"));
                     Ok(json!({
                         "id": eid,
                         "position": pos,
@@ -627,21 +748,254 @@ async fn get_session_journal(
                         "kind": kind,
                         "step": step,
                         "content": content,
+                        "author": { "type": if omnigent { "omnigent" } else { "agent" } },
+                        "scheduled_task_run_id": decode_opt_uuid_ref(r.get_ref(6)?)?,
+                        "workflow_id": decode_opt_uuid_ref(r.get_ref(7)?)?,
                     }))
                 },
             )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }).map_err(|error| match error {
+        DbError::StaleCursor(cursor) => ServerError::with_code(
+            rh_core::ErrorCode::StaleCursor, format!("journal cursor {cursor} is stale")
+        ),
+        other => other.into(),
     })?;
-    Ok(Json(json!({ "entries": entries })))
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+    Ok(Json(json!({
+        "object": "list",
+        "first_id": entries.first().map(|entry| &entry["id"]),
+        "last_id": entries.last().map(|entry| &entry["id"]),
+        "data": entries,
+        "has_more": has_more,
+    })))
 }
 
-async fn get_sharing_settings() -> Json<JsonValue> {
-    Json(json!({
-        "sharing_mode": "on",
-        "public_sharing_enabled": false,
-        "public_sharing_max_level": "read",
-    }))
+async fn get_project_order(State(state): State<Arc<AppState>>) -> ServerResult<Json<JsonValue>> {
+    let raw = state.preferences().get("local", "projects.order")?;
+    let ordered: Option<Vec<String>> = raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
+    let sort_mode = if ordered.is_some() {
+        "manual"
+    } else {
+        "alphabetical"
+    };
+    Ok(Json(json!({
+        "ordered_project_ids": ordered,
+        "sort_mode": sort_mode,
+    })))
+}
+
+async fn put_project_order(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<JsonValue>,
+) -> ServerResult<Json<JsonValue>> {
+    let ordered = body
+        .get("ordered_project_ids")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        });
+    match ordered {
+        Some(ref ids) => {
+            state
+                .preferences()
+                .set("local", "projects.order", &serde_json::to_string(ids)?)?;
+        }
+        None => {
+            let _ = state.preferences().delete("local", "projects.order")?;
+        }
+    }
+    get_project_order(State(state)).await
+}
+
+async fn post_session_journal(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<JsonValue>,
+) -> ServerResult<(StatusCode, Json<JsonValue>)> {
+    let conv_bytes = uuid_to_bytes(&id)?;
+    if state.conversations().get_conversation(&id)?.is_none() {
+        return Err(ServerError::not_found(format!("session {id} not found")));
+    }
+    let kind_str = body
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("note");
+    let kind_code = JOURNAL_KINDS
+        .iter()
+        .find(|(_, name)| *name == kind_str)
+        .map(|(code, _)| *code)
+        .ok_or_else(|| ServerError::bad_request("invalid journal kind"))?;
+    let step = body
+        .get("step")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    let content_val = body
+        .get("content")
+        .or_else(|| body.get("data"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let content_str = match &content_val {
+        JsonValue::String(s) => s.clone(),
+        other => serde_json::to_string(other)?,
+    };
+    let encoded = compress_encode(Some(&content_str))?;
+    let entry_id = generate_uuid_hex();
+    let entry_bytes = uuid_to_bytes(&entry_id)?;
+    let now = now_epoch();
+
+    let position = state.db.with_immediate_tx("post_session_journal", |tx| {
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM session_journal_entries
+             WHERE workspace_id = ?1 AND conversation_id = ?2",
+            rusqlite::params![DEFAULT_WORKSPACE_ID, conv_bytes.as_slice()],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO session_journal_entries (workspace_id, id, conversation_id, position, created_at, kind, step, idempotency_key, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                DEFAULT_WORKSPACE_ID,
+                entry_bytes.as_slice(),
+                conv_bytes.as_slice(),
+                next_pos,
+                now,
+                kind_code,
+                step.as_deref(),
+                entry_id.as_str(),
+                encoded.as_deref(),
+            ],
+        )?;
+        Ok(next_pos)
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": entry_id,
+            "position": position,
+            "kind": kind_str,
+            "step": step,
+            "content": content_val,
+            "created_at": now,
+        })),
+    ))
+}
+
+fn read_sharing_json(state: &AppState) -> JsonValue {
+    let stored: JsonValue = state
+        .preferences()
+        .get("local", "sharing.settings")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let sharing_mode = stored
+        .get("sharing_mode")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("on");
+    let public_sharing = stored
+        .get("public_sharing_enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let max_level = stored
+        .get("public_sharing_max_level")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("read");
+    let default_pub = stored
+        .get("default_public_sessions")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("off");
+    let peer_msg = stored
+        .get("peer_session_messaging_enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let sibling_dest = stored
+        .get("sibling_session_destinations")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("any_host");
+    json!({
+        "object": "sharing",
+        "sharing_mode": sharing_mode,
+        "editable": true,
+        "options": ["on", "read_only", "restricted_read_only", "off"],
+        "public_sharing_enabled": public_sharing,
+        "public_sharing_editable": true,
+        "public_sharing_max_level": max_level,
+        "public_sharing_max_level_editable": true,
+        "public_sharing_max_level_options": ["read"],
+        "default_public_sessions": default_pub,
+        "default_public_sessions_editable": true,
+        "default_public_sessions_options": ["off", "sandbox", "all"],
+        "peer_session_messaging_enabled": peer_msg,
+        "peer_session_messaging_editable": true,
+        "sibling_session_destinations": sibling_dest,
+        "sibling_session_destinations_editable": true,
+        "sibling_session_destinations_options": [
+            "current_host",
+            "current_host_or_new_sandbox",
+            "any_host",
+        ],
+    })
+}
+
+async fn get_sharing_settings(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
+    Json(read_sharing_json(&state))
+}
+
+async fn put_sharing_settings(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<JsonValue>,
+) -> ServerResult<Json<JsonValue>> {
+    let mut current = read_sharing_json(&state);
+    if let Some(obj) = current.as_object_mut() {
+        if let Some(m) = body.get("sharing_mode").and_then(JsonValue::as_str) {
+            obj.insert("sharing_mode".to_string(), json!(m));
+        }
+        if let Some(p) = body
+            .get("public_sharing")
+            .or_else(|| body.get("public_sharing_enabled"))
+            .and_then(JsonValue::as_bool)
+        {
+            obj.insert("public_sharing_enabled".to_string(), json!(p));
+        }
+        if let Some(l) = body
+            .get("public_sharing_max_level")
+            .and_then(JsonValue::as_str)
+        {
+            obj.insert("public_sharing_max_level".to_string(), json!(l));
+        }
+        if let Some(d) = body
+            .get("default_public_sessions")
+            .and_then(JsonValue::as_str)
+        {
+            obj.insert("default_public_sessions".to_string(), json!(d));
+        }
+        if let Some(pm) = body
+            .get("peer_session_messaging")
+            .or_else(|| body.get("peer_session_messaging_enabled"))
+            .and_then(JsonValue::as_bool)
+        {
+            obj.insert("peer_session_messaging_enabled".to_string(), json!(pm));
+        }
+        if let Some(sd) = body
+            .get("sibling_session_destinations")
+            .and_then(JsonValue::as_str)
+        {
+            obj.insert("sibling_session_destinations".to_string(), json!(sd));
+        }
+    }
+    state.preferences().set(
+        "local",
+        "sharing.settings",
+        &serde_json::to_string(&current)?,
+    )?;
+    Ok(Json(read_sharing_json(&state)))
 }
 
 // ── Inbox ─────────────────────────────────────────────────────────────────────
@@ -678,7 +1032,76 @@ async fn list_inbox_items(State(state): State<Arc<AppState>>) -> ServerResult<Js
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     })?;
-    Ok(Json(json!({ "items": items })))
+    let unread_count = items
+        .iter()
+        .filter(|item| item.get("status").and_then(JsonValue::as_i64) == Some(1))
+        .count();
+    Ok(Json(json!({
+        "data": items,
+        "next_cursor": JsonValue::Null,
+        "unread_count": unread_count,
+        "unread_count_capped": false,
+    })))
+}
+
+async fn mark_inbox_read_batch(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<JsonValue>>,
+) -> ServerResult<Json<JsonValue>> {
+    let agent_filter = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("agent_id").and_then(JsonValue::as_str))
+        .map(str::to_string);
+    let now = now_epoch();
+    let (marked_ids, unread_count) = state.db.with_immediate_tx("mark_inbox_read_batch", |tx| {
+        let mut ids = Vec::new();
+        if let Some(ref aid) = agent_filter {
+            let aid_bytes = uuid_to_bytes(aid)?;
+            let mut stmt = tx.prepare(
+                "SELECT id FROM inbox_items WHERE workspace_id = ?1 AND status = 1 AND agent_id = ?2 LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![DEFAULT_WORKSPACE_ID, aid_bytes.as_slice()], |r| {
+                    decode_uuid_ref(r.get_ref(0)?)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in rows {
+                let id_b = uuid_to_bytes(&id)?;
+                tx.execute(
+                    "UPDATE inbox_items SET status = 2, resolved_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                    rusqlite::params![now, DEFAULT_WORKSPACE_ID, id_b.as_slice()],
+                )?;
+                ids.push(id);
+            }
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM inbox_items WHERE workspace_id = ?1 AND status = 1 LIMIT 200",
+            )?;
+            let rows = stmt
+                .query_map([DEFAULT_WORKSPACE_ID], |r| decode_uuid_ref(r.get_ref(0)?))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in rows {
+                let id_b = uuid_to_bytes(&id)?;
+                tx.execute(
+                    "UPDATE inbox_items SET status = 2, resolved_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                    rusqlite::params![now, DEFAULT_WORKSPACE_ID, id_b.as_slice()],
+                )?;
+                ids.push(id);
+            }
+        }
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM inbox_items WHERE workspace_id = ?1 AND status = 1",
+            [DEFAULT_WORKSPACE_ID],
+            |r| r.get(0),
+        )?;
+        Ok((ids, remaining))
+    })?;
+    Ok(Json(json!({
+        "marked_ids": marked_ids,
+        "next_cursor": JsonValue::Null,
+        "unread_count": unread_count,
+        "unread_count_capped": false,
+    })))
 }
 
 async fn mark_all_inbox_read(State(state): State<Arc<AppState>>) -> ServerResult<Json<JsonValue>> {
@@ -1242,7 +1665,32 @@ async fn list_scheduled_tasks(State(state): State<Arc<AppState>>) -> ServerResul
             tasks.push(serde_json::to_value(t)?);
         }
     }
-    Ok(Json(json!({ "object": "list", "data": tasks })))
+    Ok(Json(json!({ "scheduled_tasks": tasks })))
+}
+
+async fn put_scheduled_tasks_default_timezone(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<JsonValue>,
+) -> ServerResult<Json<JsonValue>> {
+    let timezone = body
+        .get("timezone")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ServerError::unprocessable("missing timezone"))?
+        .to_string();
+    state
+        .preferences()
+        .set("local", "scheduled_tasks.default_timezone", &timezone)?;
+    Ok(Json(json!({ "timezone": timezone })))
+}
+
+async fn list_scheduled_tasks_inbox() -> Json<JsonValue> {
+    Json(json!({
+        "data": [],
+        "next_cursor": JsonValue::Null,
+        "unread_count": 0,
+    }))
 }
 
 async fn create_scheduled_task(
@@ -1484,7 +1932,7 @@ async fn list_default_policies(
     State(state): State<Arc<AppState>>,
 ) -> ServerResult<Json<JsonValue>> {
     let list = state.policies().list_defaults()?;
-    Ok(Json(json!({ "policies": list })))
+    Ok(Json(json!({ "object": "list", "data": list })))
 }
 
 async fn create_default_policy(
@@ -1535,6 +1983,38 @@ async fn get_policy(
         .get(&pid, None)?
         .ok_or_else(|| ServerError::not_found(format!("policy {pid} not found")))?;
     Ok(Json(serde_json::to_value(policy)?))
+}
+
+async fn patch_policy(
+    State(state): State<Arc<AppState>>,
+    AxumPath(pid): AxumPath<String>,
+    Json(body): Json<JsonValue>,
+) -> ServerResult<Json<JsonValue>> {
+    let existing = state
+        .policies()
+        .get(&pid, None)?
+        .ok_or_else(|| ServerError::not_found(format!("policy {pid} not found")))?;
+    let enabled = body
+        .get("enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(existing.enabled);
+    let pid_bytes = uuid_to_bytes(&pid)?;
+    state.db.with_immediate_tx("patch_policy", |tx| {
+        tx.execute(
+            "UPDATE policies SET enabled = ?1 WHERE workspace_id = ?2 AND policy_id = ?3",
+            rusqlite::params![
+                if enabled { 1 } else { 0 },
+                DEFAULT_WORKSPACE_ID,
+                pid_bytes.as_slice()
+            ],
+        )?;
+        Ok(())
+    })?;
+    let updated = state
+        .policies()
+        .get(&pid, None)?
+        .ok_or_else(|| ServerError::not_found(format!("policy {pid} not found")))?;
+    Ok(Json(serde_json::to_value(updated)?))
 }
 
 async fn delete_policy(
@@ -1629,6 +2109,16 @@ async fn list_mcp_registry(State(state): State<Arc<AppState>>) -> Json<JsonValue
     let entries: Vec<McpRegistryEntry> =
         state.mcp_registry.read().await.values().cloned().collect();
     Json(json!({ "servers": entries }))
+}
+
+async fn list_mcp_registry_services(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
+    let entries: Vec<McpRegistryEntry> =
+        state.mcp_registry.read().await.values().cloned().collect();
+    Json(json!({
+        "object": "list",
+        "data": entries,
+        "services": entries,
+    }))
 }
 
 async fn register_mcp_entry(
@@ -1748,7 +2238,31 @@ async fn reconnect_session_mcp_server(
 
 async fn list_gadgets(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
     let items: Vec<GadgetRecord> = state.gadgets.read().await.values().cloned().collect();
-    Json(json!({ "gadgets": items }))
+    Json(json!({ "object": "list", "data": items, "gadgets": items, "has_more": false }))
+}
+
+async fn list_gadgets_shelf(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
+    let items: Vec<GadgetRecord> = state
+        .gadgets
+        .read()
+        .await
+        .values()
+        .filter(|g| g.published)
+        .cloned()
+        .collect();
+    Json(json!({ "object": "list", "data": items, "has_more": false }))
+}
+
+async fn list_session_gadgets(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ServerResult<Json<JsonValue>> {
+    if state.conversations().get_conversation(&id)?.is_none() {
+        return Err(ServerError::not_found(format!("session {id} not found")));
+    }
+    Ok(Json(
+        json!({ "object": "list", "data": [], "has_more": false }),
+    ))
 }
 
 async fn create_gadget(
@@ -1894,7 +2408,7 @@ async fn list_proactive_runs() -> Json<JsonValue> {
 }
 
 async fn list_extensions() -> Json<JsonValue> {
-    Json(json!({ "extensions": [] }))
+    Json(json!({ "object": "list", "data": [] }))
 }
 
 // ── Browser Bridge, UI Actions, Dictation ─────────────────────────────────────

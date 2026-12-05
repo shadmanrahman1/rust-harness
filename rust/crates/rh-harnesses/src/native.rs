@@ -485,7 +485,7 @@ pub fn build_native_launch(
                 {
                     argv.extend(["-s".to_string(), id.clone()]);
                 }
-                if is_bypass {
+                if (is_bypass || opts.headless) && !opts.extra_args.iter().any(|a| a == "--auto") {
                     argv.push("--auto".to_string());
                 }
                 argv.extend(opts.extra_args.clone());
@@ -759,6 +759,10 @@ pub struct NativeStreamParser {
     pub reported_effort: Option<String>,
     pub usage: Option<HarnessUsage>,
     pub events: Vec<HarnessEvent>,
+    /// True once the CLI emits its terminal turn-completion record (e.g. `result`,
+    /// `turn.completed`, or OpenCode `step_finish` with non-tool-call reason), even
+    /// if a background child process keeps stdout open.
+    pub turn_finished: bool,
     seen_tools: BTreeSet<String>,
 }
 
@@ -772,6 +776,7 @@ impl NativeStreamParser {
             reported_effort: None,
             usage: None,
             events: Vec::new(),
+            turn_finished: false,
             seen_tools: BTreeSet::new(),
         }
     }
@@ -1010,6 +1015,7 @@ impl NativeStreamParser {
                 }
             }
             (NativeCliKind::Codex, _, "turn.completed") => {
+                self.turn_finished = true;
                 if let Some(u) = parse_usage_object(obj.get("usage")) {
                     self.usage = Some(u.clone());
                     out.push(HarnessEvent::UsageUpdate {
@@ -1019,6 +1025,7 @@ impl NativeStreamParser {
                 }
             }
             (NativeCliKind::Codex, _, "turn.failed") => {
+                self.turn_finished = true;
                 let msg = obj
                     .get("error")
                     .and_then(|e| e.get("message"))
@@ -1132,6 +1139,24 @@ impl NativeStreamParser {
                 }
             }
             (NativeCliKind::OpenCode, _, "step_finish") => {
+                if let Some(part) = obj.get("part").and_then(|p| p.as_object()) {
+                    let reason = part
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("stop");
+                    if matches!(reason, "error" | "failed" | "cancelled" | "canceled") {
+                        self.turn_finished = true;
+                        out.push(HarnessEvent::Error {
+                            message: format!("opencode turn ended with reason {reason}"),
+                            retryable: false,
+                        });
+                    } else if !matches!(
+                        reason,
+                        "tool-calls" | "tool_calls" | "tool-use" | "tool_use"
+                    ) {
+                        self.turn_finished = true;
+                    }
+                }
                 if let Some(part) = obj.get("part").and_then(|p| p.as_object())
                     && let Some(tokens) = part.get("tokens").and_then(|t| t.as_object())
                 {
@@ -1318,7 +1343,18 @@ impl NativeStreamParser {
                 }
             }
             (NativeCliKind::Claude, _, "result") => {
-                if let Some(res_text) = obj.get("result").and_then(|v| v.as_str())
+                self.turn_finished = true;
+                if obj.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                    let msg = obj
+                        .get("result")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("claude turn failed");
+                    out.push(HarnessEvent::Error {
+                        message: msg.to_string(),
+                        retryable: false,
+                    });
+                } else if let Some(res_text) = obj.get("result").and_then(|v| v.as_str())
                     && self.response_text.is_empty()
                 {
                     self.response_text.push_str(res_text);
@@ -1418,6 +1454,7 @@ impl NativeStreamParser {
                     }
                 }
                 "result" => {
+                    self.turn_finished = true;
                     if let Some(res) = obj.get("result").and_then(|v| v.as_object()) {
                         if let Some(cid) = res
                             .get("conversation_id")
@@ -1426,6 +1463,10 @@ impl NativeStreamParser {
                         {
                             self.external_session_id = Some(cid.to_string());
                         }
+                        let status_failed =
+                            res.get("status").and_then(|v| v.as_str()).is_some_and(|s| {
+                                !s.eq_ignore_ascii_case("SUCCESS") && !s.eq_ignore_ascii_case("OK")
+                            });
                         if let Some(err) = res
                             .get("error")
                             .and_then(|v| v.as_str())
@@ -1433,6 +1474,15 @@ impl NativeStreamParser {
                         {
                             out.push(HarnessEvent::Error {
                                 message: err.to_string(),
+                                retryable: false,
+                            });
+                        } else if status_failed {
+                            let st = res
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("ERROR");
+                            out.push(HarnessEvent::Error {
+                                message: format!("antigravity turn failed with status {st}"),
                                 retryable: false,
                             });
                         } else if let Some(resp) = res

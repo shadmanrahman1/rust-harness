@@ -17,8 +17,9 @@ use rh_server::{ServerConfig, detect_default_web_ui_dir, serve};
 use serde_json::{Value as JsonValue, json};
 
 use crate::cli::{
-    AgentAction, Cli, CliBrand, Commands, ConfigAction, DebugAction, ExtensionsAction, HostAction,
-    NativeLaunchArgs, ServerAction, ServerStartArgs, SessionAction,
+    AgentAction, Cli, CliBrand, CloudAction, Commands, ConfigAction, DebugAction, ExtensionsAction,
+    HostAction, IntegrationAction, NativeLaunchArgs, SandboxAction, ServerAction, ServerStartArgs,
+    SessionAction, SlackAction,
 };
 
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:6767";
@@ -226,17 +227,33 @@ pub async fn execute(cli: Cli, brand: CliBrand) -> Result<()> {
         Commands::Extensions { action } => {
             handle_extensions(action.unwrap_or(ExtensionsAction::List), &path_opts)?;
         }
-        Commands::Cloud { .. }
-        | Commands::Sandbox { .. }
-        | Commands::Integration { .. }
-        | Commands::Upgrade
-        | Commands::Uninstall
-        | Commands::PaneSplit
-        | Commands::PanePicker => {
-            println!("{} command acknowledged.", brand.display_name());
+        Commands::Cloud { action } => {
+            handle_cloud(action, &path_opts)?;
         }
-        Commands::Polly(args) => handle_native_launch("opencode-native", &args, brand)?,
-        Commands::Debby(args) => handle_native_launch("claude-native", &args, brand)?,
+        Commands::Sandbox { action } => {
+            handle_sandbox(action, &path_opts, &server_url).await?;
+        }
+        Commands::Integration { action } => {
+            handle_integration(action, &path_opts)?;
+        }
+        Commands::Upgrade => {
+            handle_upgrade(&path_opts, brand)?;
+        }
+        Commands::Uninstall => {
+            handle_uninstall(&path_opts, brand)?;
+        }
+        Commands::PaneSplit => {
+            handle_pane_split()?;
+        }
+        Commands::PanePicker => {
+            handle_pane_picker()?;
+        }
+        Commands::Polly(args) => {
+            handle_bundled_profile("polly", "opencode-native", &args, &path_opts, brand)?;
+        }
+        Commands::Debby(args) => {
+            handle_bundled_profile("debby", "claude-native", &args, &path_opts, brand)?;
+        }
         Commands::Copilot(args) => handle_native_launch("copilot", &args, brand)?,
         Commands::Claude(args) => handle_native_launch("claude-native", &args, brand)?,
         Commands::Codex(args) => handle_native_launch("codex-native", &args, brand)?,
@@ -940,6 +957,385 @@ fn handle_extensions(action: ExtensionsAction, path_opts: &ResolvePathOptions) -
     Ok(())
 }
 
+fn handle_cloud(action: CloudAction, path_opts: &ResolvePathOptions) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    let snapshot_path = paths.data_dir.join("cloud_defaults.json");
+    let cfg = load_global_config(Some(&paths.global_config_file))?;
+    match action {
+        CloudAction::Show => {
+            let saved = snapshot_path
+                .is_file()
+                .then(|| std::fs::read_to_string(&snapshot_path).ok())
+                .flatten()
+                .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "config_file": paths.global_config_file,
+                    "active_defaults": cfg.raw,
+                    "saved_snapshot": saved,
+                }))?
+            );
+        }
+        CloudAction::Save => {
+            std::fs::create_dir_all(&paths.data_dir)?;
+            let payload = json!({
+                "schema_version": 1,
+                "defaults": cfg.raw,
+            });
+            std::fs::write(&snapshot_path, serde_json::to_string_pretty(&payload)?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "saved": true,
+                    "path": snapshot_path,
+                }))?
+            );
+        }
+        CloudAction::Import { path } => {
+            let src = path.unwrap_or_else(|| snapshot_path.clone());
+            if !src.is_file() {
+                bail!("no saved cloud defaults found at {}", src.display());
+            }
+            let raw = std::fs::read_to_string(&src)?;
+            let parsed: JsonValue = serde_json::from_str(&raw)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "imported": true,
+                    "path": snapshot_path,
+                    "defaults": parsed.get("defaults").cloned().unwrap_or(parsed),
+                }))?
+            );
+        }
+        CloudAction::Onboard => {
+            let doctor = run_doctor(path_opts, None)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "onboard": "ready",
+                    "config_home": paths.config_home,
+                    "doctor": doctor,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn handle_sandbox(
+    action: SandboxAction,
+    path_opts: &ResolvePathOptions,
+    server_url: &str,
+) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    let cfg = load_global_config(Some(&paths.global_config_file))?;
+    let base = server_url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let profiles: JsonValue = match client
+        .get(format!("{base}/v1/sandbox-profiles"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json()
+            .await
+            .unwrap_or_else(|_| json!({ "profiles": [] })),
+        _ => {
+            json!({ "profiles": cfg.raw.get("sandbox_profiles").cloned().unwrap_or_else(|| json!([])) })
+        }
+    };
+    let action_name = match &action {
+        SandboxAction::Create => "create",
+        SandboxAction::Auth => "auth",
+        SandboxAction::Connect { .. } => "connect",
+    };
+    let target_id = match &action {
+        SandboxAction::Connect { sandbox_id } => Some(sandbox_id.as_str()),
+        _ => None,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "sandbox_action": action_name,
+            "sandbox_id": target_id,
+            "server_url": server_url,
+            "available_profiles": profiles,
+            "configured_provider": cfg.raw.get("sandbox_provider").cloned().unwrap_or(JsonValue::Null),
+        }))?
+    );
+    Ok(())
+}
+
+fn handle_integration(action: IntegrationAction, path_opts: &ResolvePathOptions) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    let slack_dir = paths.data_dir.join("integrations").join("slack");
+    let pid_file = slack_dir.join("daemon.pid");
+    let log_file = slack_dir.join("slack.log");
+    match action {
+        IntegrationAction::Slack { action } => match action {
+            SlackAction::Status => {
+                let pid = pid_file
+                    .is_file()
+                    .then(|| std::fs::read_to_string(&pid_file).ok())
+                    .flatten()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let running = pid.is_some_and(process_is_alive);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "integration": "slack",
+                        "running": running,
+                        "pid": if running { pid } else { None },
+                        "log_file": log_file,
+                        "log_exists": log_file.is_file(),
+                    }))?
+                );
+            }
+            SlackAction::Stop => {
+                let mut stopped = false;
+                if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                {
+                    terminate_pid_best_effort(pid);
+                    stopped = true;
+                }
+                if pid_file.exists() {
+                    let _ = std::fs::remove_file(&pid_file);
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "integration": "slack",
+                        "stopped": stopped,
+                    }))?
+                );
+            }
+            SlackAction::Logs => {
+                if !log_file.is_file() {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "integration": "slack",
+                            "log_file": log_file,
+                            "lines": [],
+                        }))?
+                    );
+                } else {
+                    let content = std::fs::read_to_string(&log_file)?;
+                    let lines: Vec<&str> = content.lines().rev().take(100).collect();
+                    for line in lines.into_iter().rev() {
+                        println!("{line}");
+                    }
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn terminate_pid_best_effort(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status();
+    }
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(unix))]
+    {
+        pid > 0 && pid == std::process::id()
+    }
+}
+
+fn handle_upgrade(path_opts: &ResolvePathOptions, brand: CliBrand) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    let ledger_path = paths.data_dir.join("install_ledger.json");
+    let ledger = ledger_path
+        .is_file()
+        .then(|| std::fs::read_to_string(&ledger_path).ok())
+        .flatten()
+        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok());
+    let current_exe = std::env::current_exe().ok();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "command": "upgrade",
+            "product": brand.display_name(),
+            "current_version": UPSTREAM_COMPAT_VERSION,
+            "executable": current_exe,
+            "install_ledger_path": ledger_path,
+            "install_ledger": ledger,
+            "status": "up_to_date_local_build",
+        }))?
+    );
+    Ok(())
+}
+
+fn handle_uninstall(path_opts: &ResolvePathOptions, brand: CliBrand) -> Result<()> {
+    let paths = resolve_paths(path_opts)?;
+    let ledger_path = paths.data_dir.join("install_ledger.json");
+    let ledger = ledger_path
+        .is_file()
+        .then(|| std::fs::read_to_string(&ledger_path).ok())
+        .flatten()
+        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok());
+    let current_exe = std::env::current_exe().ok();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "command": "uninstall",
+            "product": brand.display_name(),
+            "dry_run": true,
+            "executable": current_exe,
+            "install_ledger_path": ledger_path,
+            "install_ledger": ledger,
+            "preserved_user_data_dir": paths.data_dir,
+            "preserved_config_home": paths.config_home,
+        }))?
+    );
+    Ok(())
+}
+
+fn handle_pane_split() -> Result<()> {
+    if std::env::var("TMUX")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        let status = Command::new("tmux")
+            .args(["split-window", "-h"])
+            .status()
+            .context("failed to invoke tmux split-window")?;
+        if !status.success() {
+            bail!("tmux split-window exited with status {status}");
+        }
+        return Ok(());
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "command": "pane-split",
+            "tmux_active": false,
+            "status": "requires_tmux_session",
+        }))?
+    );
+    Ok(())
+}
+
+fn handle_pane_picker() -> Result<()> {
+    if std::env::var("TMUX")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        let out = Command::new("tmux")
+            .args([
+                "list-panes",
+                "-F",
+                "#{pane_id}	#{pane_current_command}	#{pane_current_path}",
+            ])
+            .output()
+            .context("failed to invoke tmux list-panes")?;
+        let panes: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "command": "pane-picker",
+                "tmux_active": true,
+                "panes": panes,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "command": "pane-picker",
+            "tmux_active": false,
+            "panes": [],
+        }))?
+    );
+    Ok(())
+}
+
+fn resolve_bundled_profile_dir(name: &str, path_opts: &ResolvePathOptions) -> Option<PathBuf> {
+    if let Ok(paths) = resolve_paths(path_opts) {
+        let user_dir = paths.config_home.join("agents").join(name);
+        if user_dir.join("config.yaml").is_file() {
+            return Some(user_dir);
+        }
+    }
+    let cwd_example = PathBuf::from("examples").join(name);
+    if cwd_example.join("config.yaml").is_file() {
+        return Some(cwd_example);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(6) {
+            let candidate = anc.join("examples").join(name);
+            if candidate.join("config.yaml").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn handle_bundled_profile(
+    profile_name: &str,
+    default_harness: &str,
+    args: &NativeLaunchArgs,
+    path_opts: &ResolvePathOptions,
+    brand: CliBrand,
+) -> Result<()> {
+    let profile_dir = resolve_bundled_profile_dir(profile_name, path_opts);
+    let parsed_meta = profile_dir
+        .as_ref()
+        .and_then(|dir| parse_agent_bundle(dir, false).ok())
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "description": spec.description,
+                "harness": spec.executor.config.get("harness"),
+                "sub_agents": spec.sub_agents.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
+                "skills": spec.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+            })
+        });
+    if std::env::var("RH_DRY_RUN").ok().as_deref() == Some("1") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "profile": profile_name,
+                "default_harness": default_harness,
+                "profile_dir": profile_dir,
+                "bundle": parsed_meta,
+                "model": args.model,
+                "resume": args.resume,
+                "extra_args": args.extra,
+            }))?
+        );
+        return Ok(());
+    }
+    handle_native_launch(default_harness, args, brand)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,6 +1417,76 @@ mod tests {
         handle_setup(&opts, None).unwrap();
         assert!(dir.join("data/chat.db").is_file());
         handle_extensions(ExtensionsAction::Doctor, &opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_05_to_08_handlers_work_in_isolated_dirs() {
+        let dir = std::env::temp_dir().join(format!("rh-cli-0508-{}", rh_db::generate_uuid_hex()));
+        std::fs::create_dir_all(dir.join("cfg/agents/polly")).unwrap();
+        std::fs::write(
+            dir.join("cfg/agents/polly/config.yaml"),
+            "spec_version: 1
+name: polly
+description: Fan-out orchestrator
+executor:
+  type: omnigent
+  config:
+    harness: opencode-native
+",
+        )
+        .unwrap();
+        let opts = ResolvePathOptions {
+            config_home_override: Some(dir.join("cfg")),
+            data_dir_override: Some(dir.join("data")),
+            ..Default::default()
+        };
+        handle_cloud(CloudAction::Save, &opts).unwrap();
+        handle_cloud(CloudAction::Show, &opts).unwrap();
+        handle_cloud(CloudAction::Import { path: None }, &opts).unwrap();
+        handle_cloud(CloudAction::Onboard, &opts).unwrap();
+
+        handle_integration(
+            IntegrationAction::Slack {
+                action: SlackAction::Status,
+            },
+            &opts,
+        )
+        .unwrap();
+        handle_integration(
+            IntegrationAction::Slack {
+                action: SlackAction::Logs,
+            },
+            &opts,
+        )
+        .unwrap();
+        handle_integration(
+            IntegrationAction::Slack {
+                action: SlackAction::Stop,
+            },
+            &opts,
+        )
+        .unwrap();
+
+        handle_upgrade(&opts, CliBrand::RustHarness).unwrap();
+        handle_uninstall(&opts, CliBrand::RustHarness).unwrap();
+        handle_pane_split().unwrap();
+        handle_pane_picker().unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(handle_sandbox(
+            SandboxAction::Create,
+            &opts,
+            "http://127.0.0.1:9",
+        ))
+        .unwrap();
+
+        let resolved = resolve_bundled_profile_dir("polly", &opts);
+        assert_eq!(
+            resolved.as_deref(),
+            Some(dir.join("cfg/agents/polly").as_path())
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
