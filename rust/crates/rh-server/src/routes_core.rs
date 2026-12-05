@@ -210,11 +210,23 @@ pub(crate) async fn compute_session_liveness(
     let norm = normalize_uuid(session_id);
     let conv = state.conversations().get_conversation(&norm).ok().flatten();
 
+    let has_live_terminal = state
+        .terminals
+        .list_for_conversation(&norm)
+        .iter()
+        .any(|t| t.alive);
+    let local_host_id = state.host_daemon.read().await.identity().host_id.clone();
+    let is_local_host_bound = conv
+        .as_ref()
+        .is_some_and(|c| c.host_id.as_deref() == Some(local_host_id.as_str()));
+
     let runner_online = if conv.is_none() {
         true
     } else {
         supervisor_handle.is_some()
             || state.live_runner.is_running(&norm).await
+            || has_live_terminal
+            || is_local_host_bound
             || conv
                 .as_ref()
                 .and_then(|c| c.runner_id.as_ref())
@@ -468,7 +480,7 @@ pub(crate) fn agent_to_json(agent: &Agent) -> JsonValue {
     })
 }
 
-fn infer_builtin_harness(agent_name: &str) -> Option<&'static str> {
+pub(crate) fn infer_builtin_harness(agent_name: &str) -> Option<&'static str> {
     match agent_name {
         "antigravity-native-ui" => Some("antigravity-native"),
         "claude-code-native-ui" => Some("claude-native"),
@@ -485,6 +497,24 @@ fn infer_builtin_harness(agent_name: &str) -> Option<&'static str> {
         "copilot" => Some("copilot"),
         "grok" => Some("grok"),
         "jcode" => Some("jcode"),
+        _ => None,
+    }
+}
+
+pub(crate) fn native_wrapper_for_harness(harness: &str) -> Option<&'static str> {
+    match harness {
+        "antigravity-native" => Some("antigravity-native-ui"),
+        "codex-native" => Some("codex-native-ui"),
+        "claude-native" => Some("claude-code-native-ui"),
+        "opencode-native" => Some("opencode-native-ui"),
+        "cursor-native" => Some("cursor-native-ui"),
+        "pi-native" => Some("pi-native-ui"),
+        "devin-native" => Some("devin-native-ui"),
+        "kiro-native" => Some("kiro-native-ui"),
+        "goose-native" => Some("goose-native-ui"),
+        "hermes-native" => Some("hermes-native-ui"),
+        "qwen-native" => Some("qwen-native-ui"),
+        "kimi-native" => Some("kimi-native-ui"),
         _ => None,
     }
 }

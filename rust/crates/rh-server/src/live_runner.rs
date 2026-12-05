@@ -1414,6 +1414,16 @@ async fn execute_native_turn(
     };
 
     ensure_local_bin_in_path(&mut cmd.env);
+    if kind == NativeCliKind::Antigravity {
+        let pty_key = TerminalKey::new(normalize_uuid(session_id), "antigravity", "main");
+        if state
+            .terminals
+            .get(&pty_key)
+            .is_some_and(|term| term.is_alive())
+        {
+            let _ = state.terminals.close(&pty_key);
+        }
+    }
     let spawn_opts = cmd.to_process_spawn_options();
     let mut guard = match ProcessTreeGuard::spawn_piped(&spawn_opts) {
         Ok(g) => g,
@@ -2196,8 +2206,13 @@ fn extract_agy_user_request(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-fn deterministic_agy_step_uuid(ext_id: &str, step_index: u64, suffix: &str) -> String {
-    let key = format!("agy_step:{ext_id}:{step_index}:{suffix}");
+fn deterministic_agy_step_uuid(
+    ext_id: &str,
+    step_index: u64,
+    discriminator: &str,
+    suffix: &str,
+) -> String {
+    let key = format!("agy_step:{ext_id}:{step_index}:{discriminator}:{suffix}");
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
         .simple()
         .to_string()
@@ -2259,45 +2274,6 @@ pub struct AgyTranscriptSyncResult {
     pub reported_model: Option<String>,
 }
 
-fn push_agy_tool_call_items(
-    ext_id: &str,
-    step_index: u64,
-    tool_calls: &[JsonValue],
-    synced_ids: &HashSet<String>,
-    to_append: &mut Vec<NewConversationItem>,
-) {
-    for (tc_idx, tc) in tool_calls.iter().enumerate() {
-        let tc_sid = deterministic_agy_step_uuid(ext_id, step_index, &format!("tc_{tc_idx}"));
-        if synced_ids.contains(&tc_sid) {
-            continue;
-        }
-        let name = tc.get("name").and_then(JsonValue::as_str).unwrap_or("tool");
-        let args_val = tc
-            .get("args")
-            .or_else(|| tc.get("arguments"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let args_str = match args_val {
-            JsonValue::String(s) => s,
-            other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
-        };
-        to_append.push(NewConversationItem {
-            item_type: "function_call".to_string(),
-            status: Some("completed".to_string()),
-            response_id: deterministic_agy_step_uuid(ext_id, step_index, "resp"),
-            data: json!({
-                "type": "function_call",
-                "call_id": tc_sid,
-                "name": name,
-                "arguments": args_str,
-            }),
-            created_by: Some("runner".to_string()),
-            stable_id: Some(tc_sid),
-            replaces_pending_id: None,
-        });
-    }
-}
-
 /// Sync new `USER_INPUT` / `PLANNER_RESPONSE` turns from an `agy` `transcript*.jsonl` file into
 /// `chat.db`, deduplicating against pre-existing items and deterministic `stable_id`s.
 pub async fn sync_antigravity_transcript_once(
@@ -2307,13 +2283,31 @@ pub async fn sync_antigravity_transcript_once(
     transcript_path: &Path,
     pty_alive: bool,
 ) -> AgyTranscriptSyncResult {
+    sync_antigravity_transcript_from_line(state, session_id, ext_id, transcript_path, pty_alive, 0)
+        .await
+}
+
+async fn sync_antigravity_transcript_from_line(
+    state: &Arc<AppState>,
+    session_id: &str,
+    ext_id: &str,
+    transcript_path: &Path,
+    pty_alive: bool,
+    min_line_index: usize,
+) -> AgyTranscriptSyncResult {
     let mut result = AgyTranscriptSyncResult::default();
+    if state.live_runner.is_running(session_id).await {
+        return result;
+    }
     let Ok(raw) = fs::read_to_string(transcript_path) else {
         return result;
     };
 
     let mut rows: Vec<JsonValue> = Vec::new();
-    for line in raw.lines() {
+    for (line_idx, line) in raw.lines().enumerate() {
+        if line_idx < min_line_index {
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2326,24 +2320,38 @@ pub async fn sync_antigravity_transcript_once(
         return result;
     }
 
-    // Collect every deterministic step UUID that could come from this transcript so we can exclude
+    // Collect every deterministic step UUID that could come from this slice so we can exclude
     // already-synced items when matching pre-PTY historical turns.
     let mut transcript_step_ids = HashSet::new();
     for (idx, row) in rows.iter().enumerate() {
         let step_index = row
             .get("step_index")
             .and_then(JsonValue::as_u64)
-            .unwrap_or(idx as u64);
-        transcript_step_ids.insert(deterministic_agy_step_uuid(ext_id, step_index, "user"));
-        transcript_step_ids.insert(deterministic_agy_step_uuid(ext_id, step_index, "asst"));
-        if let Some(tcs) = row.get("tool_calls").and_then(JsonValue::as_array) {
-            for tc_idx in 0..tcs.len() {
-                transcript_step_ids.insert(deterministic_agy_step_uuid(
-                    ext_id,
-                    step_index,
-                    &format!("tc_{tc_idx}"),
-                ));
-            }
+            .unwrap_or((min_line_index + idx) as u64);
+        let row_type = row.get("type").and_then(JsonValue::as_str).unwrap_or("");
+        let source = row.get("source").and_then(JsonValue::as_str).unwrap_or("");
+        let created_at = row
+            .get("created_at")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if row_type == "USER_INPUT" && source == "USER_EXPLICIT" {
+            let text = extract_agy_user_request(
+                row.get("content").and_then(JsonValue::as_str).unwrap_or(""),
+            );
+            let disc = format!("{created_at}|{}", norm_msg_prefix(&text));
+            transcript_step_ids.insert(deterministic_agy_step_uuid(
+                ext_id, step_index, &disc, "user",
+            ));
+        } else if row_type == "PLANNER_RESPONSE" && source == "MODEL" {
+            let content = row
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let disc = format!("{created_at}|{}", norm_msg_prefix(content));
+            transcript_step_ids.insert(deterministic_agy_step_uuid(
+                ext_id, step_index, &disc, "asst",
+            ));
         }
     }
 
@@ -2363,15 +2371,9 @@ pub async fn sync_antigravity_transcript_once(
         }
         if item.item_type == "message"
             && let Some(role) = item.data.get("role").and_then(JsonValue::as_str)
-            && let Some(text) = item
-                .data
-                .get("content")
-                .and_then(JsonValue::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|b| b.get("text"))
-                .and_then(JsonValue::as_str)
         {
-            let prefix = norm_msg_prefix(text);
+            let text = extract_text_from_message_data(&item.data);
+            let prefix = norm_msg_prefix(&text);
             if !prefix.is_empty() {
                 let role_key = if role == "user" { "user" } else { "assistant" };
                 *historical_counts.entry((role_key, prefix)).or_insert(0) += 1;
@@ -2380,7 +2382,6 @@ pub async fn sync_antigravity_transcript_once(
     }
 
     let mut to_append: Vec<NewConversationItem> = Vec::new();
-    let mut seen_new_turn = false;
     let mut latest_model: Option<String> = None;
     let mut latest_turn_phase: Option<&'static str> = None;
 
@@ -2388,10 +2389,14 @@ pub async fn sync_antigravity_transcript_once(
         let step_index = row
             .get("step_index")
             .and_then(JsonValue::as_u64)
-            .unwrap_or(idx as u64);
+            .unwrap_or((min_line_index + idx) as u64);
         let row_type = row.get("type").and_then(JsonValue::as_str).unwrap_or("");
         let source = row.get("source").and_then(JsonValue::as_str).unwrap_or("");
         let status = row.get("status").and_then(JsonValue::as_str).unwrap_or("");
+        let created_at = row
+            .get("created_at")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
 
         if row_type == "USER_INPUT" && source == "USER_EXPLICIT" {
             let raw_content = row.get("content").and_then(JsonValue::as_str).unwrap_or("");
@@ -2401,19 +2406,24 @@ pub async fn sync_antigravity_transcript_once(
             }
             latest_turn_phase = Some("running");
             let prefix = norm_msg_prefix(&text);
+            let disc = format!("{created_at}|{prefix}");
             if let Some(cnt) = historical_counts.get_mut(&("user", prefix))
                 && *cnt > 0
             {
                 *cnt -= 1;
                 continue;
             }
-            seen_new_turn = true;
-            let sid = deterministic_agy_step_uuid(ext_id, step_index, "user");
+            let sid = deterministic_agy_step_uuid(ext_id, step_index, &disc, "user");
             if !synced_ids.contains(&sid) {
                 to_append.push(NewConversationItem {
                     item_type: "message".to_string(),
                     status: Some("completed".to_string()),
-                    response_id: deterministic_agy_step_uuid(ext_id, step_index, "resp_user"),
+                    response_id: deterministic_agy_step_uuid(
+                        ext_id,
+                        step_index,
+                        &disc,
+                        "resp_user",
+                    ),
                     data: json!({
                         "type": "message",
                         "role": "user",
@@ -2442,35 +2452,22 @@ pub async fn sync_antigravity_transcript_once(
                 .and_then(JsonValue::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let tool_calls = row
-                .get("tool_calls")
-                .and_then(JsonValue::as_array)
-                .cloned()
-                .unwrap_or_default();
-
             if !content.is_empty() {
                 latest_turn_phase = Some("idle");
                 let prefix = norm_msg_prefix(content);
+                let disc = format!("{created_at}|{prefix}");
                 if let Some(cnt) = historical_counts.get_mut(&("assistant", prefix))
                     && *cnt > 0
                 {
                     *cnt -= 1;
                     continue;
                 }
-                seen_new_turn = true;
-                push_agy_tool_call_items(
-                    ext_id,
-                    step_index,
-                    &tool_calls,
-                    &synced_ids,
-                    &mut to_append,
-                );
-                let asst_sid = deterministic_agy_step_uuid(ext_id, step_index, "asst");
+                let asst_sid = deterministic_agy_step_uuid(ext_id, step_index, &disc, "asst");
                 if !synced_ids.contains(&asst_sid) {
                     to_append.push(NewConversationItem {
                         item_type: "message".to_string(),
                         status: Some("completed".to_string()),
-                        response_id: deterministic_agy_step_uuid(ext_id, step_index, "resp"),
+                        response_id: deterministic_agy_step_uuid(ext_id, step_index, &disc, "resp"),
                         data: json!({
                             "type": "message",
                             "role": "assistant",
@@ -2481,15 +2478,12 @@ pub async fn sync_antigravity_transcript_once(
                         replaces_pending_id: None,
                     });
                 }
-            } else if seen_new_turn && !tool_calls.is_empty() {
+            } else if row
+                .get("tool_calls")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
                 latest_turn_phase = Some("running");
-                push_agy_tool_call_items(
-                    ext_id,
-                    step_index,
-                    &tool_calls,
-                    &synced_ids,
-                    &mut to_append,
-                );
             }
         }
     }
@@ -2553,7 +2547,7 @@ pub async fn sync_antigravity_transcript_once(
         if should_update || result.appended_items > 0 || result.reported_model.is_some() {
             if should_update {
                 let _ = state.metadata().set_live_status(session_id, next_status);
-                emit_session_status(state, session_id, next_status, next_status == "idle").await;
+                emit_session_status(state, session_id, next_status, false).await;
                 result.latest_status = Some(next_status.to_string());
             } else {
                 state.broadcast_session_update(json!({
@@ -2576,6 +2570,19 @@ fn spawn_antigravity_transcript_sync(
     expected_instance_id: uuid::Uuid,
 ) {
     tokio::spawn(async move {
+        let db_has_items = state
+            .conversations()
+            .list_items(&session_id, 1, None, None, SortOrder::Asc, None)
+            .map(|p| !p.data.is_empty())
+            .unwrap_or(false);
+        let min_line_index = if db_has_items {
+            resolve_agy_transcript_path(&bridge_dir, external_session_id.as_deref())
+                .and_then(|(_, path)| fs::read_to_string(path).ok())
+                .map(|raw| raw.lines().count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut last_path: Option<PathBuf> = None;
         let mut last_len: Option<u64> = None;
         loop {
@@ -2594,12 +2601,13 @@ fn spawn_antigravity_transcript_sync(
                 let changed =
                     last_path.as_ref() != Some(&path) || last_len != Some(cur_len) || !alive;
                 if changed {
-                    let _ = sync_antigravity_transcript_once(
+                    let _ = sync_antigravity_transcript_from_line(
                         &state,
                         &session_id,
                         &ext_id,
                         &path,
                         alive,
+                        min_line_index,
                     )
                     .await;
                     last_path = Some(path);

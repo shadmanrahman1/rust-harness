@@ -2505,6 +2505,7 @@ async fn ws_updates_watch_snapshot_child_inheritance_parent_sse_and_delete() {
     let parent_id = parent["id"].as_str().unwrap().to_string();
     let parent_host_id = parent["host_id"].as_str().unwrap().to_string();
     assert!(!parent_host_id.is_empty());
+    assert_eq!(parent["runner_online"], true);
 
     let mut ws = TcpStream::connect(addr).await.unwrap();
     let upgrade_req = format!(
@@ -2552,12 +2553,13 @@ async fn ws_updates_watch_snapshot_child_inheritance_parent_sse_and_delete() {
         .unwrap();
     assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
 
-    // Create child omitting host_id and workspace to verify inheritance + notifications
+    // Create child omitting host_id, workspace, and labels to verify inheritance + native UI labels + notifications
     let child_resp = client
         .post(format!("{base}/v1/sessions"))
         .json(&json!({
             "title": "Inherited Child",
             "parent_conversation_id": parent_id,
+            "harness_override": "antigravity-native",
         }))
         .send()
         .await
@@ -2570,6 +2572,9 @@ async fn ws_updates_watch_snapshot_child_inheritance_parent_sse_and_delete() {
         child["workspace"].as_str(),
         Some(dir.to_string_lossy().as_ref())
     );
+    assert_eq!(child["runner_online"], true);
+    assert_eq!(child["labels"]["omnigent.ui"], "terminal");
+    assert_eq!(child["labels"]["omnigent.wrapper"], "antigravity-native-ui");
 
     let changed = recv_ws_text_frame(&mut ws).await;
     assert_eq!(changed["type"], "changed");
@@ -2675,7 +2680,10 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
                     data: json!({
                         "type": "message",
                         "role": "user",
-                        "content": [{ "type": "input_text", "text": "Historical prompt" }],
+                        "content": [
+                            { "type": "input_image", "file_id": "img1", "filename": "shot.png" },
+                            { "type": "input_text", "text": "Historical prompt" }
+                        ],
                     }),
                     created_by: Some("local".to_string()),
                     stable_id: None,
@@ -2706,6 +2714,7 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
             "source": "USER_EXPLICIT",
             "type": "USER_INPUT",
             "status": "DONE",
+            "created_at": "2026-12-05T14:58:00Z",
             "content": "<USER_REQUEST>\nHistorical prompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt=1\n</ADDITIONAL_METADATA>"
         }),
         json!({
@@ -2713,6 +2722,7 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
+            "created_at": "2026-12-05T14:58:05Z",
             "model": "gemini-4-neon-high",
             "content": "Historical reply"
         }),
@@ -2721,6 +2731,7 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
             "source": "USER_EXPLICIT",
             "type": "USER_INPUT",
             "status": "DONE",
+            "created_at": "2026-12-05T15:00:00Z",
             "content": "<USER_REQUEST>\nspawn child worker\n</USER_REQUEST>"
         }),
         json!({
@@ -2728,6 +2739,7 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
+            "created_at": "2026-12-05T15:00:02Z",
             "model": "gemini-4-neon-high",
             "content": "",
             "tool_calls": [{ "name": "call_mcp_tool", "args": { "ToolName": "sys_session_create" } }]
@@ -2737,8 +2749,26 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
             "source": "MODEL",
             "type": "PLANNER_RESPONSE",
             "status": "DONE",
+            "created_at": "2026-12-05T15:00:08Z",
             "model": "gemini-4-neon-high",
             "content": "Spawned Hydrogen High child worker."
+        }),
+        json!({
+            "step_index": 2,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-05T15:01:00Z",
+            "content": "<USER_REQUEST>\nfollow-up after collision\n</USER_REQUEST>"
+        }),
+        json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-05T15:01:05Z",
+            "model": "gemini-4-neon-high",
+            "content": "Follow-up reply."
         }),
     ];
     let body = lines
@@ -2756,7 +2786,7 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
         true,
     )
     .await;
-    assert_eq!(first.appended_items, 3);
+    assert_eq!(first.appended_items, 4);
     assert_eq!(first.latest_status.as_deref(), Some("idle"));
     assert_eq!(first.reported_model.as_deref(), Some("gemini-4-neon-high"));
 
@@ -2776,18 +2806,24 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
     let items = session["items"].as_array().unwrap();
     assert_eq!(
         items.len(),
-        5,
-        "expected 2 historical + 3 new items: {items:?}"
+        6,
+        "expected 2 historical + 4 new items (no unpaired function_calls): {items:?}"
+    );
+    assert!(
+        items.iter().all(|it| it["type"] == "message"),
+        "expected no unpaired function_call spam: {items:?}"
     );
     assert_eq!(items[2]["role"], "user");
     assert_eq!(items[2]["content"][0]["text"], "spawn child worker");
-    assert_eq!(items[3]["type"], "function_call");
-    assert_eq!(items[3]["name"], "call_mcp_tool");
-    assert_eq!(items[4]["role"], "assistant");
+    assert_eq!(items[3]["role"], "assistant");
     assert_eq!(
-        items[4]["content"][0]["text"],
+        items[3]["content"][0]["text"],
         "Spawned Hydrogen High child worker."
     );
+    assert_eq!(items[4]["role"], "user");
+    assert_eq!(items[4]["content"][0]["text"], "follow-up after collision");
+    assert_eq!(items[5]["role"], "assistant");
+    assert_eq!(items[5]["content"][0]["text"], "Follow-up reply.");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

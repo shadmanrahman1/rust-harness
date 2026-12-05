@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, patch, post, put};
 use futures::stream::{self, Stream};
-use rh_core::{Phase, SharePolicy};
+use rh_core::{Phase, SharePolicy, canonicalize_harness};
 use rh_db::{
     Conversation, ConversationItem, ConversationSortBy, CreateAgentParams,
     CreateConversationParams, DEFAULT_WORKSPACE_ID, DbError, FieldUpdate, ListConversationsParams,
@@ -32,8 +32,8 @@ use tokio::sync::broadcast;
 
 use crate::error::{ServerError, ServerResult};
 use crate::routes_core::{
-    ItemsQuery, ListQuery, compute_session_liveness, extract_and_validate_bundle, item_to_json,
-    parse_sort_order,
+    ItemsQuery, ListQuery, compute_session_liveness, extract_and_validate_bundle,
+    infer_builtin_harness, item_to_json, native_wrapper_for_harness, parse_sort_order,
 };
 use crate::state::{AppState, ElicitationVerdict, PendingElicitation, PendingInputEntry, SseFrame};
 
@@ -466,6 +466,38 @@ async fn create_session(
             .map(str::to_string)
     };
 
+    let harness_override = body
+        .get("harness_override")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let resolved_harness = harness_override
+        .as_deref()
+        .and_then(|h| canonicalize_harness(Some(h)))
+        .or_else(|| {
+            agent_id
+                .as_deref()
+                .and_then(|aid| state.agents().get(aid).ok().flatten())
+                .and_then(|a| {
+                    crate::live_runner::load_agent_bundle(&state.artifact_dir, &a)
+                        .and_then(|b| b.primary.harness)
+                        .or_else(|| infer_builtin_harness(&a.name).map(str::to_string))
+                })
+        });
+    let mut labels = parse_string_map(body.get("labels"));
+    if let Some(wrapper) = resolved_harness
+        .as_deref()
+        .and_then(native_wrapper_for_harness)
+    {
+        labels
+            .entry("omnigent.ui".to_string())
+            .or_insert_with(|| "terminal".to_string());
+        labels
+            .entry("omnigent.wrapper".to_string())
+            .or_insert_with(|| wrapper.to_string());
+    }
+
     let conv = state
         .conversations()
         .create_conversation(CreateConversationParams {
@@ -489,7 +521,7 @@ async fn create_session(
                 .get("project_id")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
-            labels: parse_string_map(body.get("labels")),
+            labels,
             reasoning_effort: body
                 .get("reasoning_effort")
                 .and_then(JsonValue::as_str)
@@ -506,10 +538,7 @@ async fn create_session(
                 .get("subagent_routing_override")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
-            harness_override: body
-                .get("harness_override")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
+            harness_override,
             side_chat_parent_id: body
                 .get("side_chat_parent_id")
                 .and_then(JsonValue::as_str)
