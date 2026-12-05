@@ -764,6 +764,7 @@ pub struct NativeStreamParser {
     /// if a background child process keeps stdout open.
     pub turn_finished: bool,
     seen_tools: BTreeSet<String>,
+    completed_agy_steps: BTreeSet<String>,
 }
 
 impl NativeStreamParser {
@@ -778,6 +779,7 @@ impl NativeStreamParser {
             events: Vec::new(),
             turn_finished: false,
             seen_tools: BTreeSet::new(),
+            completed_agy_steps: BTreeSet::new(),
         }
     }
 
@@ -819,6 +821,51 @@ impl NativeStreamParser {
             self.reported_effort = Some(e.to_string());
             out.push(HarnessEvent::EffortReported {
                 effort: e.to_string(),
+            });
+        }
+    }
+
+    fn parse_agy_tool_step(
+        &mut self,
+        step: &serde_json::Map<String, JsonValue>,
+        out: &mut Vec<HarnessEvent>,
+    ) {
+        let Some(tool) = step.get("tool_info").and_then(JsonValue::as_object) else {
+            return;
+        };
+        let Some(index) = step.get("step_index").and_then(JsonValue::as_u64) else {
+            return;
+        };
+        let name = step
+            .get("tool_name")
+            .or_else(|| tool.get("name"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("tool");
+        let conversation = self.external_session_id.as_deref().unwrap_or("local");
+        let id = format!("agy:{conversation}:{index}");
+        if self.seen_tools.insert(id.clone()) {
+            out.push(HarnessEvent::ToolCallStart {
+                call_id: Some(id.clone()),
+                name: name.to_owned(),
+                args: tool.get("parameters").cloned().unwrap_or(JsonValue::Null),
+                internally_executed: true,
+            });
+        }
+        let success = match step.get("state").and_then(JsonValue::as_str) {
+            Some("DONE") => tool.get("error").is_none_or(JsonValue::is_null),
+            Some("ERROR" | "FAILED" | "CANCELED" | "CANCELLED") => false,
+            _ => return,
+        };
+        if self.completed_agy_steps.insert(id.clone()) {
+            out.push(HarnessEvent::ToolCallResult {
+                call_id: Some(id),
+                name: name.to_owned(),
+                success,
+                output: tool
+                    .get(if success { "output" } else { "error" })
+                    .or_else(|| tool.get("output"))
+                    .cloned()
+                    .unwrap_or(JsonValue::Null),
             });
         }
     }
@@ -1443,6 +1490,11 @@ impl NativeStreamParser {
                                     }
                                 }
                             }
+                        }
+                        if su.get("step_type").and_then(JsonValue::as_str) == Some("tool")
+                            && !su.get("tool_calls").is_some_and(JsonValue::is_array)
+                        {
+                            self.parse_agy_tool_step(su, out);
                         }
                         if let Some(u) = parse_usage_object(su.get("usage")) {
                             self.usage = Some(u.clone());
@@ -2119,6 +2171,36 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--model", "claude-sonnet-4-xhigh"])
         );
+    }
+
+    #[test]
+    fn antigravity_tool_updates_pair_start_and_result_once_per_step() {
+        let mut parser = NativeStreamParser::new(NativeCliKind::Antigravity);
+        let active = r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"sample.txt"}}}}"#;
+        let done = r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"sample.txt"},"output":"1 lines, 23 bytes"}}}"#;
+        let started = parser.feed_line(active);
+        assert!(matches!(
+            started.as_slice(),
+            [HarnessEvent::ToolCallStart { call_id: Some(id), name, args, .. }]
+                if id == "agy:fixture:2" && name == "read_file" && args["Path"] == "sample.txt"
+        ));
+        assert!(parser.feed_line(active).is_empty());
+        let completed = parser.feed_line(done);
+        assert!(matches!(
+            completed.as_slice(),
+            [HarnessEvent::ToolCallResult { call_id: Some(id), success: true, output, .. }]
+                if id == "agy:fixture:2" && output == "1 lines, 23 bytes"
+        ));
+        assert!(parser.feed_line(done).is_empty());
+
+        let failed = r#"{"event":"step_update","step_update":{"conversation_id":"fixture","step_index":3,"state":"ERROR","step_type":"tool","tool_info":{"name":"read_file","error":"missing"}}}"#;
+        assert!(matches!(
+            parser.feed_line(failed).as_slice(),
+            [
+                HarnessEvent::ToolCallStart { call_id: Some(start), .. },
+                HarnessEvent::ToolCallResult { call_id: Some(end), success: false, output, .. }
+            ] if start == end && output == "missing"
+        ));
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ use rh_db::{
     rusqlite, uuid_to_bytes,
 };
 use rh_harnesses::registry::DefaultAuthCheckHook;
-use rh_pty::{PtySessionConfig, TerminalEntryInfo, TerminalKey, TerminalOutputChunk};
+use rh_pty::{PtySessionConfig, TerminalKey, TerminalOutputChunk};
 use rh_runner::{
     ContentSearchOptions, EntryType, FuzzySearchOptions, ListDirectoryOptions, ReadFileOptions,
     RunnerTunnelFrame, WorkspaceFs, WorkspaceFsError, content_search_with_options,
@@ -33,7 +33,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::error::{ServerError, ServerResult};
 use crate::routes_core::{ListQuery, parse_sort_order};
-use crate::state::{AppState, RegisteredRunner};
+use crate::state::{AppState, RegisteredRunner, SseFrame};
 
 /// Register resource, terminal, WebSocket, host, and harness routes.
 pub fn resource_routes() -> Router<Arc<AppState>> {
@@ -1041,7 +1041,10 @@ async fn list_terminals(
             })
         })
         .collect();
-    let data = entries.iter().map(terminal_resource).collect::<Vec<_>>();
+    let data = entries
+        .iter()
+        .map(|entry| terminal_resource(&entry.key, entry.alive))
+        .collect::<Vec<_>>();
     Ok(Json(
         json!({ "object": "list", "data": data, "terminals": terminals, "has_more": false }),
     ))
@@ -1071,17 +1074,33 @@ fn terminal_resource_id(key: &TerminalKey) -> String {
     )
 }
 
-fn terminal_resource(entry: &TerminalEntryInfo) -> JsonValue {
+fn terminal_resource(key: &TerminalKey, running: bool) -> JsonValue {
     json!({
-        "id": terminal_resource_id(&entry.key),
+        "id": terminal_resource_id(key),
+        "object": "session.resource",
         "type": "terminal",
-        "name": entry.key.terminal_name,
+        "session_id": key.conversation_id,
+        "name": key.terminal_name,
         "metadata": {
-            "terminal_name": entry.key.terminal_name,
-            "session_key": entry.key.session_key,
-            "running": entry.alive,
+            "terminal_name": key.terminal_name,
+            "session_key": key.session_key,
+            "running": running,
         },
     })
+}
+
+pub(crate) async fn publish_terminal_ready(state: &AppState, key: &TerminalKey) {
+    const EVENT: &str = "session.resource.created";
+    state
+        .publish_sse(
+            &key.conversation_id,
+            SseFrame {
+                event_name: Some(EVENT.to_owned()),
+                payload: json!({ "type": EVENT, "resource": terminal_resource(key, true) }),
+                terminal: false,
+            },
+        )
+        .await;
 }
 
 fn find_terminal_key(state: &AppState, id: &str, terminal: &str) -> TerminalKey {
@@ -1175,7 +1194,7 @@ async fn get_terminal(
         .into_iter()
         .find(|e| e.key == key)
         .ok_or_else(|| ServerError::not_found(format!("terminal {tid} not found")))?;
-    Ok(Json(terminal_resource(&entry)))
+    Ok(Json(terminal_resource(&entry.key, entry.alive)))
 }
 
 async fn delete_terminal(

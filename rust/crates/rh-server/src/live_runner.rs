@@ -24,12 +24,12 @@ use rh_harnesses::native::{
 use rh_harnesses::sdk_bridge::{SdkAdapter, SdkBridgeConfig, SdkHarnessKind, SdkWireProtocol};
 use rh_harnesses::{HarnessAdapter, HarnessEvent, HarnessLaunchRequest, HarnessTurnReceipt};
 use rh_policy::PolicyEngine;
-use rh_pty::{ProcessTreeGuard, PtySessionConfig, TerminalKey, terminate_tree};
+use rh_pty::{ProcessTreeGuard, PtySessionConfig, TerminalKey, TerminalSession, terminate_tree};
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::routes_core::item_to_json;
-use crate::routes_resources::session_workspace_path;
+use crate::routes_resources::{publish_terminal_ready, session_workspace_path};
 use crate::routes_sessions::publish_child_session_update;
 use crate::state::{AppState, PendingInputEntry, SseFrame};
 use crate::{ServerError, ServerResult};
@@ -172,6 +172,7 @@ struct ActiveTurnHandle {
 pub struct LiveRunnerManager {
     active: Mutex<HashMap<String, ActiveTurnHandle>>,
     executable_overrides: StdMutex<HashMap<String, String>>,
+    antigravity_terminal_launch: Mutex<()>,
 }
 
 impl LiveRunnerManager {
@@ -742,6 +743,26 @@ pub(crate) async fn recover_native_terminal(
     state: &Arc<AppState>,
     conv: &rh_db::Conversation,
 ) -> ServerResult<JsonValue> {
+    let opened = open_native_terminal(state, conv, false).await?;
+    let recovery = if opened.already_connected {
+        "already_connected"
+    } else {
+        "native_terminal_ready"
+    };
+    Ok(json!({ "queued": false, "recovered": true, "recovery": recovery }))
+}
+
+struct OpenedNativeTerminal {
+    terminal: Arc<TerminalSession>,
+    bridge_dir: Option<PathBuf>,
+    already_connected: bool,
+}
+
+async fn open_native_terminal(
+    state: &Arc<AppState>,
+    conv: &rh_db::Conversation,
+    owns_turn: bool,
+) -> ServerResult<OpenedNativeTerminal> {
     let bundle = resolve_session_bundle(state, conv);
     let profile = active_profile_for_session(conv, bundle.as_ref());
     let harness = resolve_effective_harness(conv, bundle.as_ref()).ok_or_else(|| {
@@ -752,14 +773,28 @@ pub(crate) async fn recover_native_terminal(
     })?;
     let terminal_name = kind.as_harness_id().trim_end_matches("-native");
     let key = TerminalKey::new(&conv.id, terminal_name, "main");
-    if state
+    let _launch = if kind == NativeCliKind::Antigravity {
+        Some(state.live_runner.antigravity_terminal_launch.lock().await)
+    } else {
+        None
+    };
+    if let Some(terminal) = state
         .terminals
         .get(&key)
-        .is_some_and(|terminal| terminal.is_alive())
+        .filter(|terminal| terminal.is_alive())
     {
-        return Ok(json!({ "queued": false, "recovered": true, "recovery": "already_connected" }));
+        publish_terminal_ready(state, &key).await;
+        return Ok(OpenedNativeTerminal {
+            terminal,
+            bridge_dir: (kind == NativeCliKind::Antigravity)
+                .then(|| {
+                    antigravity_bridge_dir(state, &conv.id, conv.external_session_id.as_deref())
+                })
+                .flatten(),
+            already_connected: true,
+        });
     }
-    if state.live_runner.is_running(&conv.id).await {
+    if !owns_turn && state.live_runner.is_running(&conv.id).await {
         return Err(ServerError::conflict(
             "a turn is already running for this session",
         ));
@@ -868,8 +903,9 @@ pub(crate) async fn recover_native_terminal(
             "the harness exited before its terminal was ready",
         ));
     }
+    publish_terminal_ready(state, &key_for_sync).await;
     if kind == NativeCliKind::Antigravity
-        && let Some(bridge_dir) = bridge_dir_for_sync
+        && let Some(bridge_dir) = bridge_dir_for_sync.clone()
     {
         spawn_antigravity_transcript_sync(
             Arc::clone(state),
@@ -880,7 +916,11 @@ pub(crate) async fn recover_native_terminal(
             started.id,
         );
     }
-    Ok(json!({ "queued": false, "recovered": true, "recovery": "native_terminal_ready" }))
+    Ok(OpenedNativeTerminal {
+        terminal: started,
+        bridge_dir: bridge_dir_for_sync,
+        already_connected: false,
+    })
 }
 
 async fn run_single_turn(
@@ -979,6 +1019,31 @@ async fn run_single_turn(
     }
 
     let (inactivity_timeout, max_turn_timeout) = resolve_turn_timeouts();
+
+    // User-facing Antigravity sessions use the same TUI as Terminal view.
+    // Delegated workers retain the headless protocol and its structured receipts.
+    if uses_shared_antigravity_terminal(&conv)
+        && NativeCliKind::from_harness_id(&harness) == Some(NativeCliKind::Antigravity)
+        && req.system_prompt.is_none()
+    {
+        let outcome = run_shared_antigravity_turn(
+            state,
+            &conv,
+            &req,
+            &response_id,
+            cancel_rx,
+            inactivity_timeout,
+            max_turn_timeout,
+        )
+        .await;
+        return match outcome {
+            Ok(cancelled) => cancelled,
+            Err(error) => {
+                persist_turn_error(state, session_id, &response_id, &error.to_string()).await;
+                false
+            }
+        };
+    }
 
     if let Some(kind) = NativeCliKind::from_harness_id(&harness) {
         return execute_native_turn(
@@ -1153,6 +1218,23 @@ fn copy_dir_recursive_if_missing(src: &Path, dst: &Path) {
     }
 }
 
+fn antigravity_bridge_dir(
+    state: &AppState,
+    session_id: &str,
+    external_id: Option<&str>,
+) -> Option<PathBuf> {
+    external_id
+        .and_then(|id| find_legacy_bridge_dir(state, NativeCliKind::Antigravity, id))
+        .or_else(|| {
+            let data_dir = state
+                .config
+                .data_dir
+                .as_deref()
+                .or_else(|| state.artifact_dir.parent())?;
+            Some(data_dir.join("antigravity-native").join(session_id))
+        })
+}
+
 fn prepare_antigravity_bridge_dir(
     state: &AppState,
     session_id: &str,
@@ -1162,16 +1244,9 @@ fn prepare_antigravity_bridge_dir(
     mcp_bin: &str,
     mcp_args: &[String],
 ) -> Option<PathBuf> {
-    let bridge_dir = if let Some(existing) = existing_bridge {
-        existing.to_path_buf()
-    } else {
-        let data_dir = state
-            .config
-            .data_dir
-            .clone()
-            .or_else(|| state.artifact_dir.parent().map(Path::to_path_buf))?;
-        data_dir.join("antigravity-native").join(session_id)
-    };
+    let bridge_dir = existing_bridge
+        .map(Path::to_path_buf)
+        .or_else(|| antigravity_bridge_dir(state, session_id, None))?;
 
     let iso_gemini = bridge_dir.join("agy-home").join(".gemini");
     let iso_cli = iso_gemini.join("antigravity-cli");
@@ -1364,6 +1439,223 @@ fn prepare_antigravity_bridge_dir(
     }
 
     Some(bridge_dir)
+}
+
+const AGY_IDLE_FOOTER: &str = "? for shortcuts";
+const AGY_BUSY_FOOTER: &str = "esc to cancel";
+const AGY_FOOTER_WINDOW: usize = 8192;
+
+fn uses_shared_antigravity_terminal(conv: &rh_db::Conversation) -> bool {
+    cfg!(unix)
+        && conv.host_id.is_some()
+        && conv.agent_id.is_some()
+        && conv.parent_conversation_id.is_none()
+        && conv
+            .labels
+            .get("omnigent.ui")
+            .is_some_and(|ui| ui == "terminal")
+        && conv
+            .labels
+            .get("omnigent.wrapper")
+            .is_some_and(|wrapper| wrapper == "antigravity-native-ui")
+}
+
+pub(crate) fn has_shared_antigravity_terminal(
+    state: &AppState,
+    conv: &rh_db::Conversation,
+) -> bool {
+    uses_shared_antigravity_terminal(conv)
+        && state
+            .terminals
+            .get(&TerminalKey::new(&conv.id, "antigravity", "main"))
+            .is_some_and(|terminal| terminal.is_alive())
+}
+
+fn append_terminal_output(recent: &mut Vec<u8>, bytes: &[u8]) {
+    recent.extend_from_slice(bytes);
+    if recent.len() > AGY_FOOTER_WINDOW {
+        recent.drain(..recent.len() - AGY_FOOTER_WINDOW);
+    }
+}
+
+fn antigravity_footer(recent: &[u8]) -> Option<bool> {
+    let output = String::from_utf8_lossy(recent);
+    match (output.rfind(AGY_IDLE_FOOTER), output.rfind(AGY_BUSY_FOOTER)) {
+        (None, None) => None,
+        (None, Some(_)) => Some(false),
+        (Some(idle), busy) => Some(busy.is_none_or(|busy| idle > busy)),
+    }
+}
+
+struct SharedAntigravityReply {
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+fn matching_antigravity_reply(
+    transcript: &str,
+    first_line: usize,
+    prompt: &str,
+) -> Option<SharedAntigravityReply> {
+    let mut matched = false;
+    let mut reply = None;
+    for line in transcript.lines().skip(first_line) {
+        let Ok(row) = serde_json::from_str::<JsonValue>(line) else {
+            continue;
+        };
+        let content = row["content"].as_str().unwrap_or("").trim();
+        match (row["type"].as_str(), row["source"].as_str()) {
+            (Some("USER_INPUT"), Some("USER_EXPLICIT")) => {
+                if reply.is_some() {
+                    return reply;
+                }
+                matched = extract_agy_user_request(content).replace("\r\n", "\n") == prompt.trim();
+            }
+            (Some("PLANNER_RESPONSE"), Some("MODEL")) if matched => {
+                reply = (row["status"] == "DONE" && !content.is_empty()).then(|| {
+                    SharedAntigravityReply {
+                        text: content.to_owned(),
+                        model: row["model"].as_str().map(str::to_owned),
+                        effort: row["effort"].as_str().map(str::to_owned),
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    reply
+}
+
+async fn run_shared_antigravity_turn(
+    state: &Arc<AppState>,
+    conv: &rh_db::Conversation,
+    req: &HarnessLaunchRequest,
+    response_id: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+    inactivity_timeout: Duration,
+    max_turn_timeout: Duration,
+) -> ServerResult<bool> {
+    let prompt = req.prompt.replace("\r\n", "\n").replace('\r', "\n");
+    if prompt
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(ServerError::bad_request(
+            "Chat prompt contains terminal control characters",
+        ));
+    }
+    let opened = open_native_terminal(state, conv, true).await?;
+    let bridge_dir = opened
+        .bridge_dir
+        .ok_or_else(|| ServerError::conflict("the Antigravity transcript bridge is unavailable"))?;
+    let terminal = opened.terminal;
+    let (snapshot, _, mut output) = terminal.attach();
+    let mut recent = Vec::with_capacity(AGY_FOOTER_WINDOW);
+    append_terminal_output(&mut recent, &snapshot);
+    let ready = tokio::time::sleep(Duration::from_secs(20));
+    tokio::pin!(ready);
+    while antigravity_footer(&recent).is_none() {
+        tokio::select! {
+            _ = cancel_rx.changed() => return Ok(true),
+            _ = &mut ready => return Err(ServerError::conflict(
+                "the Antigravity composer did not become ready. Open Terminal to check its prompt",
+            )),
+            chunk = output.recv() => {
+                let chunk = chunk.map_err(|_| ServerError::conflict("the Antigravity terminal became unavailable"))?;
+                append_terminal_output(&mut recent, &chunk.data);
+            }
+        }
+    }
+    if *cancel_rx.borrow() {
+        return Ok(true);
+    }
+
+    let external_id = state
+        .conversations()
+        .get_conversation(&conv.id)?
+        .and_then(|current| current.external_session_id);
+    let baseline = if let Some((_, path)) =
+        resolve_agy_transcript_path(&bridge_dir, external_id.as_deref())
+    {
+        let lines = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|error| {
+                ServerError::conflict(format!("cannot read the Antigravity transcript: {error}"))
+            })?
+            .lines()
+            .count();
+        Some((path, lines))
+    } else {
+        None
+    };
+    // Bracketed paste keeps a multiline Chat prompt as one composer entry.
+    terminal.write_input(format!("\x1b[200~{prompt}\x1b[201~").as_bytes())?;
+    tokio::select! {
+        _ = cancel_rx.changed() => {
+            let _ = terminal.write_input(b"\x1b");
+            return Ok(true);
+        }
+        _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+    }
+    terminal.write_input(b"\r")?;
+    recent.clear();
+
+    let hard_deadline = tokio::time::sleep(max_turn_timeout);
+    let inactive_deadline = tokio::time::sleep(inactivity_timeout);
+    tokio::pin!(hard_deadline, inactive_deadline);
+    let mut check = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                let _ = terminal.write_input(b"\x1b");
+                return Ok(true);
+            }
+            _ = &mut hard_deadline => break,
+            _ = &mut inactive_deadline => break,
+            chunk = output.recv() => {
+                if let Ok(chunk) = chunk {
+                    append_terminal_output(&mut recent, &chunk.data);
+                    inactive_deadline.as_mut().reset(tokio::time::Instant::now() + inactivity_timeout);
+                } else if !terminal.is_alive() {
+                    return Err(ServerError::conflict("the Antigravity terminal exited during the turn"));
+                }
+            }
+            _ = check.tick() => {
+                if !terminal.is_alive() {
+                    return Err(ServerError::conflict("the Antigravity terminal exited during the turn"));
+                }
+                if antigravity_footer(&recent) == Some(true)
+                    && let Some((ext_id, path)) = resolve_agy_transcript_path(&bridge_dir, external_id.as_deref())
+                    && let Ok(transcript) = tokio::fs::read_to_string(&path).await
+                {
+                    let first_line = baseline.as_ref().filter(|(prior, _)| *prior == path)
+                        .map_or(0, |(_, lines)| *lines);
+                    if let Some(reply) = matching_antigravity_reply(&transcript, first_line, &prompt) {
+                        let mut receipt = HarnessTurnReceipt::from_request(req);
+                        receipt.finalize_identity(reply.model.as_deref(), reply.effort.as_deref())
+                            .map_err(|error| ServerError::conflict(error.to_string()))?;
+                        state.metadata().set_external_session_id(&conv.id, &ext_id)?;
+                        if let Some(model) = reply.model {
+                            state.conversations().update_conversation(
+                                &conv.id, UpdateConversationParams {
+                                    reported_model: Some(model),
+                                    ..Default::default()
+                                },
+                            )?;
+                        }
+                        persist_assistant_message(state, &conv.id, response_id, &reply.text).await;
+                        complete_turn_success(state, &conv.id, response_id, false).await;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    let _ = terminal.write_input(b"\x1b");
+    Err(ServerError::conflict(
+        "the shared Antigravity turn timed out before reporting a reply",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1642,7 +1934,7 @@ async fn execute_native_turn(
     if !receipt.response_text.trim().is_empty() {
         persist_assistant_message(state, session_id, response_id, &receipt.response_text).await;
     }
-    complete_turn_success(state, session_id, response_id).await;
+    complete_turn_success(state, session_id, response_id, true).await;
     false
 }
 
@@ -1773,7 +2065,7 @@ async fn execute_acp_turn(
         persist_turn_error(state, session_id, response_id, &errs.join("; ")).await;
         return false;
     }
-    complete_turn_success(state, session_id, response_id).await;
+    complete_turn_success(state, session_id, response_id, true).await;
     false
 }
 
@@ -1931,7 +2223,7 @@ async fn execute_sdk_turn(
     if !receipt.response_text.trim().is_empty() {
         persist_assistant_message(state, session_id, response_id, &receipt.response_text).await;
     }
-    complete_turn_success(state, session_id, response_id).await;
+    complete_turn_success(state, session_id, response_id, true).await;
     false
 }
 
@@ -2105,7 +2397,12 @@ async fn persist_assistant_message(
     .await;
 }
 
-async fn complete_turn_success(state: &Arc<AppState>, session_id: &str, response_id: &str) {
+async fn complete_turn_success(
+    state: &Arc<AppState>,
+    session_id: &str,
+    response_id: &str,
+    close_stream: bool,
+) {
     let _ = state.metadata().set_live_status(session_id, "idle");
     state
         .publish_sse(
@@ -2120,7 +2417,7 @@ async fn complete_turn_success(state: &Arc<AppState>, session_id: &str, response
             },
         )
         .await;
-    emit_session_status(state, session_id, "idle", true).await;
+    emit_session_status(state, session_id, "idle", close_stream).await;
 }
 
 async fn persist_turn_error(
@@ -2162,7 +2459,13 @@ async fn persist_turn_error(
             },
         )
         .await;
-    emit_session_status(state, session_id, "failed", true).await;
+    let keep_stream = state
+        .conversations()
+        .get_conversation(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|conv| has_shared_antigravity_terminal(state, &conv));
+    emit_session_status(state, session_id, "failed", !keep_stream).await;
 }
 
 async fn emit_session_status(
@@ -2808,6 +3111,26 @@ fn dir_contains_filename_token(dir: &Path, token: &str, depth: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_antigravity_reply_matches_only_the_current_multiline_input() {
+        let transcript = [
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"same prompt\nsecond line"}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"old reply"}"#,
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"another prompt"}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"earlier CLI reply"}"#,
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>same prompt\nsecond line</USER_REQUEST>"}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"ACTIVE","content":"partial"}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"fixture-model","content":"current reply"}"#,
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"next CLI prompt"}"#,
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"later CLI reply"}"#,
+        ];
+        let prompt = "same prompt\nsecond line";
+        assert!(matching_antigravity_reply(&transcript[..6].join("\n"), 2, prompt).is_none());
+        let reply = matching_antigravity_reply(&transcript.join("\n"), 2, prompt).unwrap();
+        assert_eq!(reply.text, "current reply");
+        assert_eq!(reply.model.as_deref(), Some("fixture-model"));
+    }
 
     #[test]
     fn extract_agy_user_request_parses_tagged_and_plain_inputs() {

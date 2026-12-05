@@ -408,6 +408,7 @@ async fn retry_session_resumes_existing_native_parent_and_child_terminals() {
             .unwrap();
         let endpoint = format!("/v1/sessions/{id}/events");
         let retry = || Some(json!({"type": "retry_session", "data": {}}));
+        let mut notifications = state.get_or_create_stream(id).await.subscribe();
         let (status, result) = json_req(&app, "POST", &endpoint, retry()).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(result["recovery"], "native_terminal_ready");
@@ -415,6 +416,14 @@ async fn retry_session_resumes_existing_native_parent_and_child_terminals() {
         let (_, list) = json_req(&app, "GET", &terminal, None).await;
         assert_eq!(list["data"][0]["id"], "terminal_antigravity_main");
         assert_eq!(list["data"][0]["metadata"]["running"], true);
+        let ready = notifications.try_recv().unwrap();
+        assert_eq!(
+            ready.event_name.as_deref(),
+            Some("session.resource.created")
+        );
+        assert!(!ready.terminal);
+        assert_eq!(ready.payload["resource"], list["data"][0]);
+        assert_eq!(ready.payload["resource"]["session_id"], id);
         let key = rh_pty::TerminalKey::new(id, "antigravity", "main");
         let (scrollback, _, mut output) = state.terminals.attach(&key).unwrap();
         let mut output_text = String::from_utf8_lossy(&scrollback).into_owned();
@@ -429,6 +438,7 @@ async fn retry_session_resumes_existing_native_parent_and_child_terminals() {
         assert!(output_text.contains(&format!("--conversation {saved}")));
         let (_, repeated) = json_req(&app, "POST", &endpoint, retry()).await;
         assert_eq!(repeated["recovery"], "already_connected");
+        assert_eq!(notifications.try_recv().unwrap().payload, ready.payload);
         assert_eq!(state.terminals.list_for_conversation(id).len(), 1);
         let (status, _) = json_req(
             &app,
@@ -1893,7 +1903,16 @@ async fn live_runner_handles_lingering_fd_partial_error_tool_steps_and_pwd() {
     let agy_ok_script = write_script(
         "mock_agy_lingering.sh",
         &format!(
-            "#!/bin/sh\nprintf '%s' \"$PWD\" > '{}'\n(sleep 30) &\necho '{{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{{\"model\":\"test-model\"}}}}'\nsleep 0.5\necho '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c1\",\"step_type\":\"agent_response\",\"text_delta\":\"Finished \"}}}}'\necho '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"Finished cleanly\"}}}}'\nsleep 30\n",
+            concat!(
+                "#!/bin/sh\nprintf '%s' \"$PWD\" > '{}'\n(sleep 30) &\n",
+                "echo '{{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{{\"model\":\"test-model\"}}}}'\n",
+                "echo '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c1\",\"step_index\":2,\"step_type\":\"tool\",\"state\":\"ACTIVE\",\"tool_name\":\"read_file\",\"tool_info\":{{\"parameters\":{{\"Path\":\"sample.txt\"}}}}}}}}'\n",
+                "sleep 0.5\n",
+                "echo '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c1\",\"step_index\":2,\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"read_file\",\"tool_info\":{{\"output\":\"1 lines, 23 bytes\"}}}}}}'\n",
+                "echo '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"c1\",\"step_type\":\"agent_response\",\"text_delta\":\"Finished \"}}}}'\n",
+                "echo '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"Finished cleanly\"}}}}'\n",
+                "sleep 30\n",
+            ),
             pwd_record.display()
         ),
     );
@@ -1905,7 +1924,10 @@ async fn live_runner_handles_lingering_fd_partial_error_tool_steps_and_pwd() {
         &app,
         "POST",
         "/v1/sessions",
-        Some(json!({"title": "AgyLingeringFD", "agent_id": agy_id, "workspace": ws})),
+        Some(
+            json!({"title": "AgyLingeringFD", "agent_id": agy_id, "workspace": ws,
+                    "labels": {"omnigent.ui": "chat"}}),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -1925,10 +1947,23 @@ async fn live_runner_handles_lingering_fd_partial_error_tool_steps_and_pwd() {
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let (_, items) = json_req(&app, "GET", &format!("/v1/sessions/{sid1}/items"), None).await;
-        if items["data"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|it| it["role"] == "assistant" && it.to_string().contains("Finished cleanly"))
-        }) {
+        let data = items["data"].as_array().unwrap();
+        if data
+            .iter()
+            .any(|it| it["role"] == "assistant" && it.to_string().contains("Finished cleanly"))
+        {
+            let tools: Vec<_> = data
+                .iter()
+                .filter(|item| item["call_id"] == "agy:c1:2")
+                .map(|item| (&item["type"], &item["status"]))
+                .collect();
+            assert_eq!(
+                tools,
+                vec![
+                    (&json!("function_call"), &json!("completed")),
+                    (&json!("function_call_output"), &json!("completed")),
+                ]
+            );
             got_ok = true;
             break;
         }
@@ -1959,7 +1994,10 @@ async fn live_runner_handles_lingering_fd_partial_error_tool_steps_and_pwd() {
         &app,
         "POST",
         "/v1/sessions",
-        Some(json!({"title": "AgyPartialError", "agent_id": agy_id, "workspace": ws})),
+        Some(
+            json!({"title": "AgyPartialError", "agent_id": agy_id, "workspace": ws,
+                    "labels": {"omnigent.ui": "chat"}}),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -2331,6 +2369,7 @@ echo '{{"event":"result","result":{{"conversation_id":"agy-conv-mcp-1","status":
             "title": "Agy MCP Session",
             "workspace": ws.to_string_lossy(),
             "harness_override": "antigravity-native",
+            "labels": {"omnigent.ui": "chat"},
         })),
     )
     .await;

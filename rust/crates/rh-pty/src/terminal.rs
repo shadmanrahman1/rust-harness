@@ -432,13 +432,17 @@ impl TerminalSession {
                 key: self.key.clone(),
             });
         }
+        let filtered = sanitize_terminal_input(&self.key.terminal_name, data);
+        if filtered.is_empty() {
+            return Ok(data.len());
+        }
         let mut writer_guard = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         let Some(writer) = writer_guard.as_mut() else {
             return Err(TerminalError::Closed {
                 key: self.key.clone(),
             });
         };
-        writer.write_all(data)?;
+        writer.write_all(&filtered)?;
         writer.flush()?;
         drop(writer_guard);
 
@@ -1482,6 +1486,47 @@ fn jobs_answer(
     }
 }
 
+/// Whether `terminal_name` identifies a dedicated native-agent TUI pane spawned
+/// directly as an orphaned-PGID session leader (no job-control parent shell).
+fn is_native_agent_terminal_name(terminal_name: &str) -> bool {
+    let lower = terminal_name.trim().to_ascii_lowercase();
+    lower == "kimi" || NATIVE_PANE_TERMINAL_NAMES.iter().any(|name| *name == lower)
+}
+
+/// Filter `Ctrl+Z` (`0x1a` / Kitty `\x1b[122;5u`) out of input bound for dedicated
+/// native-agent TUI panes.
+///
+/// Direct PTY panes run the TUI binary as an orphaned-PGID session leader with no
+/// parent job-control shell. TUIs such as Bubble Tea (`agy`) handle `Ctrl+Z` by
+/// restoring the PTY to cooked mode (`icanon echo`), sending `SIGTSTP`, and
+/// waiting forever for `SIGCONT`; POSIX silently ignores default `SIGTSTP` for
+/// orphaned process groups, leaving the pane deadlocked with raw `^Z`/`^[` echoes
+/// printed below the prompt. User shell panes preserve `Ctrl+Z` untouched.
+fn sanitize_terminal_input<'a>(terminal_name: &str, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    const KITTY_CTRL_Z: &[u8] = b"\x1b[122;5u";
+    if !is_native_agent_terminal_name(terminal_name) {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let has_sub = data.contains(&0x1a);
+    let has_kitty = data.windows(KITTY_CTRL_Z.len()).any(|w| w == KITTY_CTRL_Z);
+    if !has_sub && !has_kitty {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == 0x1a {
+            i += 1;
+        } else if data[i..].starts_with(KITTY_CTRL_Z) {
+            i += KITTY_CTRL_Z.len();
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1696,5 +1741,25 @@ mod tests {
             ShellInspection::from_untrusted(&bad_state),
             ShellInspection::UNKNOWN
         );
+    }
+
+    #[test]
+    fn native_agent_pane_drops_ctrl_z_while_user_shell_preserves_it() {
+        assert_eq!(
+            sanitize_terminal_input("antigravity", b"\x1a").as_ref(),
+            b""
+        );
+        assert_eq!(
+            sanitize_terminal_input("codex", b"hello\x1aworld").as_ref(),
+            b"helloworld"
+        );
+        assert_eq!(
+            sanitize_terminal_input("antigravity", b"a\x1b[122;5ub").as_ref(),
+            b"ab"
+        );
+        assert_eq!(sanitize_terminal_input("kimi", b"\x1a").as_ref(), b"");
+        // Interactive user shell panes keep Ctrl+Z for normal job control.
+        assert_eq!(sanitize_terminal_input("bash", b"\x1a").as_ref(), b"\x1a");
+        assert_eq!(sanitize_terminal_input("shell", b"\x1a").as_ref(), b"\x1a");
     }
 }
