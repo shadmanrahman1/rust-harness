@@ -1895,7 +1895,7 @@ async fn ingest_single_event(
         }
         "retry_session" => crate::live_runner::recover_native_terminal(state, conv).await,
         "interrupt" => {
-            let keep_stream = crate::live_runner::has_shared_antigravity_terminal(state, conv);
+            let keep_stream = crate::live_runner::has_shared_native_terminal(state, conv);
             let _ = state.live_runner.cancel(&conv.id).await;
             let _ = state
                 .supervisor

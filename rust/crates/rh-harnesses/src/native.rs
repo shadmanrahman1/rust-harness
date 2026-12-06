@@ -437,6 +437,16 @@ pub fn build_native_launch(
                         format!("model_reasoning_effort=\"{effort}\""),
                     ]);
                 }
+                if let Some(ref cwd) = opts.cwd {
+                    let cwd_str = cwd.to_string_lossy();
+                    let quoted_cwd = serde_json::to_string(cwd_str.as_ref()).unwrap_or_default();
+                    if !quoted_cwd.is_empty() {
+                        argv.extend([
+                            "-c".to_string(),
+                            format!("projects.{quoted_cwd}.trust_level=\"trusted\""),
+                        ]);
+                    }
+                }
                 if is_bypass {
                     argv.push("--dangerously-bypass-approvals-and-sandbox".to_string());
                 } else if let Some(mode) = opts.permission_mode.as_deref().filter(|s| !s.is_empty())
@@ -449,6 +459,11 @@ pub fn build_native_launch(
                     argv.extend(["resume".to_string(), id.clone()]);
                 }
                 argv.extend(opts.extra_args.clone());
+                if let Some(ref prompt) = opts.prompt
+                    && !prompt.trim().is_empty()
+                {
+                    argv.push(prompt.clone());
+                }
             }
             if let Some(ref bridge) = opts.bridge_dir {
                 env.insert(

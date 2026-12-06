@@ -763,6 +763,15 @@ async fn open_native_terminal(
     conv: &rh_db::Conversation,
     owns_turn: bool,
 ) -> ServerResult<OpenedNativeTerminal> {
+    open_native_terminal_with_prompt(state, conv, owns_turn, None).await
+}
+
+async fn open_native_terminal_with_prompt(
+    state: &Arc<AppState>,
+    conv: &rh_db::Conversation,
+    owns_turn: bool,
+    initial_prompt: Option<&str>,
+) -> ServerResult<OpenedNativeTerminal> {
     let bundle = resolve_session_bundle(state, conv);
     let profile = active_profile_for_session(conv, bundle.as_ref());
     let harness = resolve_effective_harness(conv, bundle.as_ref()).ok_or_else(|| {
@@ -800,7 +809,12 @@ async fn open_native_terminal(
         ));
     }
 
-    let mut req = HarnessLaunchRequest::new(&harness, "");
+    let launch_prompt = if kind == NativeCliKind::Codex {
+        initial_prompt.unwrap_or("")
+    } else {
+        ""
+    };
+    let mut req = HarnessLaunchRequest::new(&harness, launch_prompt);
     req.session_id.clone_from(&conv.id);
     req.headless = false;
     req.stream = false;
@@ -849,7 +863,8 @@ async fn open_native_terminal(
         .labels
         .get("permission_mode")
         .cloned()
-        .or_else(|| profile.as_ref().and_then(|p| p.permission_mode.clone()));
+        .or_else(|| profile.as_ref().and_then(|p| p.permission_mode.clone()))
+        .or_else(|| (kind == NativeCliKind::Codex && owns_turn).then(|| "never".to_string()));
 
     let mut opts = NativeLaunchOptions::from_request(kind, &req);
     opts.bridge_dir = req
@@ -911,6 +926,15 @@ async fn open_native_terminal(
             Arc::clone(state),
             conv.id.clone(),
             bridge_dir,
+            ext_id_for_sync,
+            key_for_sync,
+            started.id,
+        );
+    } else if kind == NativeCliKind::Codex {
+        spawn_codex_transcript_sync(
+            Arc::clone(state),
+            conv.id.clone(),
+            req.cwd.clone(),
             ext_id_for_sync,
             key_for_sync,
             started.id,
@@ -1020,13 +1044,37 @@ async fn run_single_turn(
 
     let (inactivity_timeout, max_turn_timeout) = resolve_turn_timeouts();
 
-    // User-facing Antigravity sessions use the same TUI as Terminal view.
-    // Delegated workers retain the headless protocol and its structured receipts.
-    if uses_shared_antigravity_terminal(&conv)
+    // User-facing native UI sessions (both parent and MCP-created child workers)
+    // run inside the same live PTY shown in Terminal view so Chat and CLI stay
+    // open and synchronized simultaneously.
+    if uses_shared_antigravity_terminal(state, &conv)
         && NativeCliKind::from_harness_id(&harness) == Some(NativeCliKind::Antigravity)
         && req.system_prompt.is_none()
     {
         let outcome = run_shared_antigravity_turn(
+            state,
+            &conv,
+            &req,
+            &response_id,
+            cancel_rx,
+            inactivity_timeout,
+            max_turn_timeout,
+        )
+        .await;
+        return match outcome {
+            Ok(cancelled) => cancelled,
+            Err(error) => {
+                persist_turn_error(state, session_id, &response_id, &error.to_string()).await;
+                false
+            }
+        };
+    }
+
+    if uses_shared_codex_terminal(state, &conv)
+        && NativeCliKind::from_harness_id(&harness) == Some(NativeCliKind::Codex)
+        && req.system_prompt.is_none()
+    {
+        let outcome = run_shared_codex_turn(
             state,
             &conv,
             &req,
@@ -1445,11 +1493,15 @@ const AGY_IDLE_FOOTER: &str = "? for shortcuts";
 const AGY_BUSY_FOOTER: &str = "esc to cancel";
 const AGY_FOOTER_WINDOW: usize = 8192;
 
-fn uses_shared_antigravity_terminal(conv: &rh_db::Conversation) -> bool {
+fn uses_shared_antigravity_terminal(state: &AppState, conv: &rh_db::Conversation) -> bool {
     cfg!(unix)
         && conv.host_id.is_some()
         && conv.agent_id.is_some()
-        && conv.parent_conversation_id.is_none()
+        && state
+            .live_runner
+            .resolve_override("antigravity-native")
+            .is_none()
+        && state.live_runner.resolve_override("antigravity").is_none()
         && conv
             .labels
             .get("omnigent.ui")
@@ -1460,15 +1512,33 @@ fn uses_shared_antigravity_terminal(conv: &rh_db::Conversation) -> bool {
             .is_some_and(|wrapper| wrapper == "antigravity-native-ui")
 }
 
-pub(crate) fn has_shared_antigravity_terminal(
-    state: &AppState,
-    conv: &rh_db::Conversation,
-) -> bool {
-    uses_shared_antigravity_terminal(conv)
+fn uses_shared_codex_terminal(state: &AppState, conv: &rh_db::Conversation) -> bool {
+    cfg!(unix)
+        && conv.host_id.is_some()
+        && conv.agent_id.is_some()
+        && state.live_runner.resolve_override("codex-native").is_none()
+        && state.live_runner.resolve_override("codex").is_none()
+        && conv
+            .labels
+            .get("omnigent.ui")
+            .is_some_and(|ui| ui == "terminal")
+        && conv
+            .labels
+            .get("omnigent.wrapper")
+            .is_some_and(|wrapper| wrapper == "codex-native-ui")
+}
+
+pub(crate) fn has_shared_native_terminal(state: &AppState, conv: &rh_db::Conversation) -> bool {
+    (uses_shared_antigravity_terminal(state, conv)
         && state
             .terminals
             .get(&TerminalKey::new(&conv.id, "antigravity", "main"))
-            .is_some_and(|terminal| terminal.is_alive())
+            .is_some_and(|terminal| terminal.is_alive()))
+        || (uses_shared_codex_terminal(state, conv)
+            && state
+                .terminals
+                .get(&TerminalKey::new(&conv.id, "codex", "main"))
+                .is_some_and(|terminal| terminal.is_alive()))
 }
 
 fn append_terminal_output(recent: &mut Vec<u8>, bytes: &[u8]) {
@@ -1655,6 +1725,469 @@ async fn run_shared_antigravity_turn(
     let _ = terminal.write_input(b"\x1b");
     Err(ServerError::conflict(
         "the shared Antigravity turn timed out before reporting a reply",
+    ))
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    if let Ok(raw) = env::var("CODEX_HOME")
+        && !raw.trim().is_empty()
+    {
+        return Some(PathBuf::from(raw));
+    }
+    env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".codex"))
+}
+
+fn collect_codex_rollout_files_recursive(
+    dir: &Path,
+    out: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.is_dir() {
+            collect_codex_rollout_files_recursive(&path, out);
+        } else if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+        {
+            let mtime = ent
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            out.push((mtime, path));
+        }
+    }
+}
+
+fn list_codex_rollout_files(codex_home: &Path) -> Vec<PathBuf> {
+    let sessions_dir = codex_home.join("sessions");
+    let mut found = Vec::new();
+    collect_codex_rollout_files_recursive(&sessions_dir, &mut found);
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn find_codex_rollout_by_id(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
+    let suffix = format!("-{thread_id}.jsonl");
+    list_codex_rollout_files(codex_home).into_iter().find(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(&suffix))
+    })
+}
+
+fn extract_codex_content_text(content: Option<&JsonValue>) -> String {
+    let Some(arr) = content.and_then(JsonValue::as_array) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for part in arr {
+        if let Some(txt) = part.get("text").and_then(JsonValue::as_str)
+            && !txt.is_empty()
+        {
+            parts.push(txt);
+        }
+    }
+    parts.join("\n").trim().to_string()
+}
+
+fn codex_rollout_meta(raw: &str) -> (Option<String>, Option<String>) {
+    for line in raw.lines().take(8) {
+        let Ok(row) = serde_json::from_str::<JsonValue>(line) else {
+            continue;
+        };
+        if row["type"].as_str() == Some("session_meta") {
+            let tid = row["payload"]["id"]
+                .as_str()
+                .or_else(|| row["payload"]["session_id"].as_str())
+                .map(str::to_owned);
+            let cwd = row["payload"]["cwd"].as_str().map(str::to_owned);
+            return (tid, cwd);
+        }
+    }
+    (None, None)
+}
+
+fn discover_new_codex_rollout(
+    codex_home: &Path,
+    existing: &std::collections::HashSet<PathBuf>,
+    cwd: Option<&Path>,
+    prompt: &str,
+) -> Option<(String, PathBuf)> {
+    let expected_cwd = cwd.map(|p| {
+        fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    });
+    let prompt_norm = prompt.replace("\r\n", "\n").trim().to_string();
+    let mut cwd_fallback: Option<(String, PathBuf)> = None;
+    for path in list_codex_rollout_files(codex_home).into_iter().take(24) {
+        if existing.contains(&path) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let (Some(tid), rollout_cwd) = codex_rollout_meta(&raw) else {
+            continue;
+        };
+        let cwd_matches = match (&expected_cwd, &rollout_cwd) {
+            (Some(exp), Some(got)) => {
+                let got_canon = fs::canonicalize(got)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| got.clone());
+                exp == &got_canon || exp.eq_ignore_ascii_case(&got_canon)
+            }
+            (None, _) => true,
+            _ => false,
+        };
+        if !cwd_matches {
+            continue;
+        }
+        // Prefer exact UserMessage prompt match when present.
+        let turn_state = parse_codex_rollout_turn(&raw, 0, &prompt_norm);
+        if turn_state.matched_turn_id.is_some() {
+            return Some((tid, path));
+        }
+        if cwd_fallback.is_none() {
+            cwd_fallback = Some((tid, path));
+        }
+    }
+    cwd_fallback
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CodexTurnOutcome {
+    Completed(String),
+    Error(String),
+    Aborted,
+}
+
+#[derive(Debug, Default)]
+struct CodexRolloutTurnState {
+    thread_id: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    matched_turn_id: Option<String>,
+    agent_messages: Vec<(String, String)>,
+    outcome: Option<CodexTurnOutcome>,
+}
+
+fn parse_codex_rollout_turn(
+    rollout: &str,
+    first_line: usize,
+    prompt: &str,
+) -> CodexRolloutTurnState {
+    let mut state = CodexRolloutTurnState::default();
+    let prompt_norm = prompt.replace("\r\n", "\n").trim().to_string();
+    for line in rollout.lines().skip(first_line) {
+        let Ok(row) = serde_json::from_str::<JsonValue>(line) else {
+            continue;
+        };
+        match row["type"].as_str() {
+            Some("session_meta") => {
+                if let Some(id) = row["payload"]["id"]
+                    .as_str()
+                    .or_else(|| row["payload"]["session_id"].as_str())
+                {
+                    state.thread_id = Some(id.to_owned());
+                }
+            }
+            Some("turn_context") => {
+                if let Some(m) = row["payload"]["model"].as_str()
+                    && !m.trim().is_empty()
+                {
+                    state.model = Some(m.to_owned());
+                }
+                if let Some(e) = row["payload"]["effort"]
+                    .as_str()
+                    .or_else(|| row["payload"]["reasoning_effort"].as_str())
+                    && !e.trim().is_empty()
+                {
+                    state.effort = Some(e.to_owned());
+                }
+            }
+            Some("event_msg") => {
+                let payload = &row["payload"];
+                match payload["type"].as_str() {
+                    Some("thread_settings_applied") => {
+                        if let Some(tid) = payload["thread_id"].as_str() {
+                            state.thread_id = Some(tid.to_owned());
+                        }
+                        if let Some(m) = payload["thread_settings"]["model"].as_str()
+                            && !m.trim().is_empty()
+                        {
+                            state.model = Some(m.to_owned());
+                        }
+                        if let Some(e) = payload["thread_settings"]["reasoning_effort"]
+                            .as_str()
+                            .or_else(|| {
+                                payload["thread_settings"]["model_reasoning_effort"].as_str()
+                            })
+                            && !e.trim().is_empty()
+                        {
+                            state.effort = Some(e.to_owned());
+                        }
+                    }
+                    Some("item_completed") => {
+                        let item = &payload["item"];
+                        let turn_id = payload["turn_id"].as_str();
+                        match item["type"].as_str() {
+                            Some("UserMessage") => {
+                                let text = extract_codex_content_text(item.get("content"))
+                                    .replace("\r\n", "\n");
+                                if !prompt_norm.is_empty() && text.trim() == prompt_norm {
+                                    state.matched_turn_id = turn_id.map(str::to_owned);
+                                    state.agent_messages.clear();
+                                    state.outcome = None;
+                                }
+                            }
+                            Some("AgentMessage") => {
+                                let turn_matches = match (&state.matched_turn_id, turn_id) {
+                                    (Some(expected), Some(got)) => expected == got,
+                                    (None, _) => true,
+                                    _ => false,
+                                };
+                                if turn_matches {
+                                    let text = extract_codex_content_text(item.get("content"));
+                                    if !text.is_empty() {
+                                        let id =
+                                            item["id"].as_str().map(str::to_owned).unwrap_or_else(
+                                                || format!("msg-{}", state.agent_messages.len()),
+                                            );
+                                        state.agent_messages.push((id, text));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("task_complete") => {
+                        let turn_id = payload["turn_id"].as_str();
+                        let turn_matches = match (&state.matched_turn_id, turn_id) {
+                            (Some(expected), Some(got)) => expected == got,
+                            (None, _) => true,
+                            _ => false,
+                        };
+                        if turn_matches {
+                            if let Some(err_msg) = payload["error"]["message"]
+                                .as_str()
+                                .or_else(|| payload["error"].as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                state.outcome = Some(CodexTurnOutcome::Error(err_msg.to_owned()));
+                            } else {
+                                let final_text = payload["last_agent_message"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| state.agent_messages.last().map(|(_, t)| t.clone()))
+                                    .unwrap_or_default();
+                                state.outcome = Some(CodexTurnOutcome::Completed(final_text));
+                            }
+                        }
+                    }
+                    Some("turn_aborted") => {
+                        let turn_id = payload["turn_id"].as_str();
+                        let turn_matches = match (&state.matched_turn_id, turn_id) {
+                            (Some(expected), Some(got)) => expected == got,
+                            (None, _) => true,
+                            _ => false,
+                        };
+                        if turn_matches {
+                            state.outcome = Some(CodexTurnOutcome::Aborted);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
+async fn run_shared_codex_turn(
+    state: &Arc<AppState>,
+    conv: &rh_db::Conversation,
+    req: &HarnessLaunchRequest,
+    response_id: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+    inactivity_timeout: Duration,
+    max_turn_timeout: Duration,
+) -> ServerResult<bool> {
+    let prompt = req.prompt.replace("\r\n", "\n").replace('\r', "\n");
+    if prompt
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(ServerError::bad_request(
+            "Chat prompt contains terminal control characters",
+        ));
+    }
+    let codex_home = codex_home_dir()
+        .ok_or_else(|| ServerError::conflict("cannot resolve CODEX_HOME for shared Codex turn"))?;
+    let existing_ext_id = state
+        .conversations()
+        .get_conversation(&conv.id)?
+        .and_then(|c| c.external_session_id)
+        .filter(|s| !s.trim().is_empty());
+
+    let pre_existing_rollouts: std::collections::HashSet<PathBuf> =
+        list_codex_rollout_files(&codex_home).into_iter().collect();
+    let baseline: Option<(String, PathBuf, usize)> = existing_ext_id.as_deref().and_then(|ext| {
+        let path = find_codex_rollout_by_id(&codex_home, ext)?;
+        let lines = fs::read_to_string(&path).ok()?.lines().count();
+        Some((ext.to_owned(), path, lines))
+    });
+
+    let opened = open_native_terminal_with_prompt(state, conv, true, Some(&prompt)).await?;
+    let terminal = opened.terminal;
+    let (_, _, mut output) = terminal.attach();
+
+    if opened.already_connected {
+        terminal.write_input(format!("\x1b[200~{prompt}\x1b[201~").as_bytes())?;
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                let _ = terminal.write_input(b"\x1b");
+                return Ok(true);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+        terminal.write_input(b"\r")?;
+    }
+
+    let mut tracked_rollout = baseline;
+    let mut persisted_ext = existing_ext_id.is_some();
+    let mut persisted_model: Option<String> = None;
+    let mut streamed_msg_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let hard_deadline = tokio::time::sleep(max_turn_timeout);
+    let inactive_deadline = tokio::time::sleep(inactivity_timeout);
+    tokio::pin!(hard_deadline, inactive_deadline);
+    let mut check = tokio::time::interval(Duration::from_millis(250));
+
+    loop {
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                let _ = terminal.write_input(b"\x1b");
+                return Ok(true);
+            }
+            _ = &mut hard_deadline => break,
+            _ = &mut inactive_deadline => break,
+            chunk = output.recv() => {
+                if chunk.is_ok() {
+                    inactive_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + inactivity_timeout);
+                } else if !terminal.is_alive() {
+                    return Err(ServerError::conflict("the Codex terminal exited during the turn"));
+                }
+            }
+            _ = check.tick() => {
+                if !terminal.is_alive() {
+                    return Err(ServerError::conflict("the Codex terminal exited during the turn"));
+                }
+                if tracked_rollout.is_none()
+                    && let Some((tid, path)) = discover_new_codex_rollout(
+                        &codex_home,
+                        &pre_existing_rollouts,
+                        req.cwd.as_deref(),
+                        &prompt,
+                    )
+                {
+                    tracked_rollout = Some((tid, path, 0));
+                }
+                let Some((ref tid, ref path, first_line)) = tracked_rollout else {
+                    continue;
+                };
+                if !persisted_ext {
+                    let _ = state.metadata().set_external_session_id(&conv.id, tid);
+                    persisted_ext = true;
+                }
+                let Ok(raw) = tokio::fs::read_to_string(path).await else {
+                    continue;
+                };
+                let parsed = parse_codex_rollout_turn(&raw, first_line, &prompt);
+                if let Some(ref model) = parsed.model
+                    && persisted_model.as_deref() != Some(model.as_str())
+                {
+                    let _ = state.conversations().update_conversation(
+                        &conv.id,
+                        UpdateConversationParams {
+                            reported_model: Some(model.clone()),
+                            ..Default::default()
+                        },
+                    );
+                    persisted_model = Some(model.clone());
+                }
+                for (msg_id, text) in &parsed.agent_messages {
+                    if streamed_msg_ids.insert(msg_id.clone()) {
+                        inactive_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + inactivity_timeout);
+                        let delta = if streamed_msg_ids.len() == 1 {
+                            text.clone()
+                        } else {
+                            format!("\n\n{text}")
+                        };
+                        state
+                            .publish_sse(
+                                &conv.id,
+                                SseFrame {
+                                    event_name: Some("response.output_text.delta".to_string()),
+                                    payload: json!({
+                                        "type": "response.output_text.delta",
+                                        "delta": delta,
+                                        "response_id": response_id,
+                                    }),
+                                    terminal: false,
+                                },
+                            )
+                            .await;
+                    }
+                }
+                if let Some(outcome) = parsed.outcome {
+                    match outcome {
+                        CodexTurnOutcome::Error(err_msg) => {
+                            return Err(ServerError::conflict(err_msg));
+                        }
+                        CodexTurnOutcome::Aborted => {
+                            return Ok(true);
+                        }
+                        CodexTurnOutcome::Completed(reply_text) => {
+                            let mut receipt = HarnessTurnReceipt::from_request(req);
+                            receipt
+                                .finalize_identity(
+                                    parsed.model.as_deref().or(persisted_model.as_deref()),
+                                    parsed.effort.as_deref(),
+                                )
+                                .map_err(|error| ServerError::conflict(error.to_string()))?;
+                            if !reply_text.is_empty() {
+                                persist_assistant_message(state, &conv.id, response_id, &reply_text)
+                                    .await;
+                            }
+                            complete_turn_success(state, &conv.id, response_id, false).await;
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = terminal.write_input(b"\x1b");
+    Err(ServerError::conflict(
+        "the shared Codex turn timed out before reporting a reply",
     ))
 }
 
@@ -2464,7 +2997,7 @@ async fn persist_turn_error(
         .get_conversation(session_id)
         .ok()
         .flatten()
-        .is_some_and(|conv| has_shared_antigravity_terminal(state, &conv));
+        .is_some_and(|conv| has_shared_native_terminal(state, &conv));
     emit_session_status(state, session_id, "failed", !keep_stream).await;
 }
 
@@ -2924,6 +3457,179 @@ fn spawn_antigravity_transcript_sync(
     });
 }
 
+fn spawn_codex_transcript_sync(
+    state: Arc<AppState>,
+    session_id: String,
+    cwd: Option<PathBuf>,
+    external_session_id: Option<String>,
+    terminal_key: TerminalKey,
+    expected_instance_id: uuid::Uuid,
+) {
+    tokio::spawn(async move {
+        let Some(codex_home) = codex_home_dir() else {
+            return;
+        };
+        let pre_existing: std::collections::HashSet<PathBuf> =
+            list_codex_rollout_files(&codex_home).into_iter().collect();
+        let mut tracked_ext = external_session_id.filter(|s| !s.trim().is_empty());
+        let mut tracked_path = tracked_ext
+            .as_deref()
+            .and_then(|ext| find_codex_rollout_by_id(&codex_home, ext));
+        let mut synced_lines = tracked_path
+            .as_deref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0);
+        let mut last_len: Option<u64> = tracked_path
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len());
+
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(term) = state.terminals.get(&terminal_key) else {
+                break;
+            };
+            if term.id != expected_instance_id {
+                break;
+            }
+            let alive = term.is_alive();
+            if state.live_runner.is_running(&session_id).await {
+                // While run_shared_codex_turn owns this turn, keep synced_lines current
+                // so background sync won't duplicate messages once the turn completes.
+                if tracked_path.is_none()
+                    && let Ok(Some(conv)) = state.conversations().get_conversation(&session_id)
+                    && let Some(ext) = conv.external_session_id.filter(|s| !s.trim().is_empty())
+                {
+                    tracked_path = find_codex_rollout_by_id(&codex_home, &ext);
+                    tracked_ext = Some(ext);
+                }
+                if let Some(ref p) = tracked_path
+                    && let Ok(raw) = fs::read_to_string(p)
+                {
+                    synced_lines = raw.lines().count();
+                    last_len = fs::metadata(p).ok().map(|m| m.len());
+                }
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            if tracked_path.is_none() {
+                if let Ok(Some(conv)) = state.conversations().get_conversation(&session_id)
+                    && let Some(ext) = conv.external_session_id.filter(|s| !s.trim().is_empty())
+                    && let Some(p) = find_codex_rollout_by_id(&codex_home, &ext)
+                {
+                    tracked_ext = Some(ext);
+                    tracked_path = Some(p);
+                } else if let Some((tid, p)) =
+                    discover_new_codex_rollout(&codex_home, &pre_existing, cwd.as_deref(), "")
+                {
+                    let _ = state.metadata().set_external_session_id(&session_id, &tid);
+                    tracked_ext = Some(tid);
+                    tracked_path = Some(p);
+                }
+            }
+            if let (Some(ext_id), Some(path)) = (tracked_ext.as_deref(), tracked_path.as_deref()) {
+                let cur_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if last_len != Some(cur_len) || !alive {
+                    if let Ok(raw) = tokio::fs::read_to_string(path).await {
+                        let lines: Vec<&str> = raw.lines().collect();
+                        for (idx, line) in lines.iter().enumerate().skip(synced_lines) {
+                            let Ok(row) = serde_json::from_str::<JsonValue>(line) else {
+                                continue;
+                            };
+                            if row["type"].as_str() != Some("event_msg") {
+                                continue;
+                            }
+                            let payload = &row["payload"];
+                            match payload["type"].as_str() {
+                                Some("thread_settings_applied") => {
+                                    if let Some(m) = payload["thread_settings"]["model"].as_str()
+                                        && !m.trim().is_empty()
+                                    {
+                                        let _ = state.conversations().update_conversation(
+                                            &session_id,
+                                            UpdateConversationParams {
+                                                reported_model: Some(m.to_owned()),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                }
+                                Some("item_completed")
+                                    if payload["item"]["type"].as_str() == Some("UserMessage") =>
+                                {
+                                    let text =
+                                        extract_codex_content_text(payload["item"].get("content"));
+                                    if !text.is_empty() {
+                                        let sid = format!("codex-pty-u-{ext_id}-{idx}");
+                                        append_and_broadcast_item(
+                                            &state,
+                                            &session_id,
+                                            NewConversationItem {
+                                                item_type: "message".to_string(),
+                                                status: Some("completed".to_string()),
+                                                response_id: format!("codex_pty_{ext_id}"),
+                                                data: json!({
+                                                    "type": "message",
+                                                    "role": "user",
+                                                    "content": [{ "type": "input_text", "text": text }],
+                                                }),
+                                                created_by: Some("user".to_string()),
+                                                stable_id: Some(sid),
+                                                replaces_pending_id: None,
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Some("task_complete") => {
+                                    if let Some(msg) = payload["last_agent_message"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let sid = format!("codex-pty-a-{ext_id}-{idx}");
+                                        append_and_broadcast_item(
+                                            &state,
+                                            &session_id,
+                                            NewConversationItem {
+                                                item_type: "message".to_string(),
+                                                status: Some("completed".to_string()),
+                                                response_id: format!("codex_pty_{ext_id}"),
+                                                data: json!({
+                                                    "type": "message",
+                                                    "role": "assistant",
+                                                    "content": [{ "type": "output_text", "text": msg }],
+                                                }),
+                                                created_by: Some("runner".to_string()),
+                                                stable_id: Some(sid),
+                                                replaces_pending_id: None,
+                                            },
+                                        )
+                                        .await;
+                                        let _ =
+                                            state.metadata().set_live_status(&session_id, "idle");
+                                        emit_session_status(&state, &session_id, "idle", false)
+                                            .await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        synced_lines = lines.len();
+                    }
+                    last_len = Some(cur_len);
+                }
+            }
+            if !alive {
+                break;
+            }
+        }
+    });
+}
+
 async fn terminate_guard_blocking(tree_guard: &Arc<StdMutex<Option<ProcessTreeGuard>>>) {
     let tg = Arc::clone(tree_guard);
     let _ = tokio::task::spawn_blocking(move || {
@@ -3137,6 +3843,146 @@ mod tests {
         let tagged = "<USER_REQUEST>\n  spawn child worker\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt=1\n</ADDITIONAL_METADATA>";
         assert_eq!(extract_agy_user_request(tagged), "spawn child worker");
         assert_eq!(extract_agy_user_request("  plain text  "), "plain text");
+    }
+
+    #[test]
+    fn codex_rollout_turn_parser_extracts_model_progress_reply_and_errors() {
+        let ok_rollout = [
+            r#"{"type":"session_meta","payload":{"id":"01a246e6-70e3-7f13-9f06-0283f348b785","cwd":"/tmp/work"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"01a246e6-70e3-7f13-9f06-0283f348b785","thread_settings":{"model":"gpt-6-luna","reasoning_effort":"high"}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Audit Track A"}]}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"a1","content":[{"type":"Text","text":"Checking workspace..."}]}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"Final audit report.","error":null}}"#,
+        ]
+        .join("\n");
+        let parsed = parse_codex_rollout_turn(&ok_rollout, 0, "Audit Track A");
+        assert_eq!(
+            parsed.thread_id.as_deref(),
+            Some("01a246e6-70e3-7f13-9f06-0283f348b785")
+        );
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(parsed.effort.as_deref(), Some("high"));
+        assert_eq!(parsed.matched_turn_id.as_deref(), Some("t1"));
+        assert_eq!(parsed.agent_messages.len(), 1);
+        assert_eq!(parsed.agent_messages[0].1, "Checking workspace...");
+        assert_eq!(
+            parsed.outcome,
+            Some(CodexTurnOutcome::Completed(
+                "Final audit report.".to_string()
+            ))
+        );
+
+        let err_rollout = [
+            r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Run check"}]}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","last_agent_message":null,"error":{"message":"You've hit your usage limit"}}}"#,
+        ]
+        .join("\n");
+        let parsed_err = parse_codex_rollout_turn(&err_rollout, 0, "Run check");
+        assert_eq!(
+            parsed_err.outcome,
+            Some(CodexTurnOutcome::Error(
+                "You've hit your usage limit".to_string()
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_terminal_eligibility_includes_native_children_and_excludes_subagent_mirrors() {
+        use crate::ServerConfig;
+        use rh_db::CreateConversationParams;
+        let dir =
+            std::env::temp_dir().join(format!("rh-shared-elig-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            database_uri: Some(format!("sqlite:///{}/chat.db", dir.display())),
+            artifact_dir: Some(dir.join("artifacts")),
+            config_home: Some(dir.join("config")),
+            data_dir: Some(dir.join("data")),
+            web_ui_dir: None,
+            base_path: String::new(),
+            auth_mode: "none".to_string(),
+            scheduler_enabled: false,
+            hide_cost: false,
+        };
+        let state = AppState::from_config(cfg).unwrap();
+        let mut codex_labels = std::collections::BTreeMap::new();
+        codex_labels.insert("omnigent.ui".to_string(), "terminal".to_string());
+        codex_labels.insert(
+            "omnigent.wrapper".to_string(),
+            "codex-native-ui".to_string(),
+        );
+        let ws = Some(dir.to_string_lossy().into_owned());
+        let host_id = Some(generate_uuid_hex());
+        let codex_agent_id = Some(generate_uuid_hex());
+        let agy_agent_id = Some(generate_uuid_hex());
+        let parent = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                agent_id: agy_agent_id.clone(),
+                host_id: host_id.clone(),
+                workspace: ws.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        let parent_id = Some(parent.id.clone());
+        let codex_child = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                kind: Some("sub_agent".to_string()),
+                agent_id: codex_agent_id.clone(),
+                parent_conversation_id: parent_id.clone(),
+                host_id: host_id.clone(),
+                workspace: ws.clone(),
+                labels: codex_labels,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(uses_shared_codex_terminal(&state, &codex_child));
+
+        let mut agy_labels = std::collections::BTreeMap::new();
+        agy_labels.insert("omnigent.ui".to_string(), "terminal".to_string());
+        agy_labels.insert(
+            "omnigent.wrapper".to_string(),
+            "antigravity-native-ui".to_string(),
+        );
+        let agy_child = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                kind: Some("sub_agent".to_string()),
+                agent_id: agy_agent_id,
+                parent_conversation_id: parent_id.clone(),
+                host_id: host_id.clone(),
+                workspace: ws.clone(),
+                labels: agy_labels,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(uses_shared_antigravity_terminal(&state, &agy_child));
+
+        // Internal read-only subagent mirror must NOT claim a shared terminal.
+        let mut mirror_labels = std::collections::BTreeMap::new();
+        mirror_labels.insert("omnigent.ui".to_string(), "terminal".to_string());
+        mirror_labels.insert(
+            "omnigent.wrapper".to_string(),
+            "codex-native-ui-subagent".to_string(),
+        );
+        let mirror_child = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                kind: Some("sub_agent".to_string()),
+                agent_id: codex_agent_id,
+                parent_conversation_id: parent_id,
+                host_id,
+                workspace: ws,
+                labels: mirror_labels,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!uses_shared_codex_terminal(&state, &mirror_child));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
