@@ -1141,6 +1141,115 @@ pub(crate) fn item_to_json(item: &rh_db::ConversationItem) -> JsonValue {
     JsonValue::Object(obj)
 }
 
+/// Normalize a user message payload so `content` is always a `MessageContentBlock[]`
+/// array (`input_text` / `input_image` / `input_file`), matching the web UI's
+/// `itemsToBlocks` and `session.input.consumed` parsers.
+pub(crate) fn normalize_user_message_data(data: &JsonValue) -> JsonValue {
+    let mut obj = match data {
+        JsonValue::Object(map) => map.clone(),
+        JsonValue::String(text) => {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                "content".to_string(),
+                json!([{ "type": "input_text", "text": text }]),
+            );
+            m
+        }
+        _ => serde_json::Map::new(),
+    };
+    obj.entry("type".to_string())
+        .or_insert_with(|| json!("message"));
+    obj.entry("role".to_string())
+        .or_insert_with(|| json!("user"));
+
+    let normalized_content = match obj.get("content") {
+        Some(JsonValue::Array(arr)) => Some(JsonValue::Array(arr.clone())),
+        Some(JsonValue::String(text)) => Some(json!([{ "type": "input_text", "text": text }])),
+        _ => obj
+            .get("text")
+            .and_then(JsonValue::as_str)
+            .map(|text| json!([{ "type": "input_text", "text": text }])),
+    };
+    if let Some(content) = normalized_content {
+        obj.insert("content".to_string(), content);
+    }
+    JsonValue::Object(obj)
+}
+
+/// Extract the `MessageContentBlock[]` array for `SessionResponse.pending_inputs`.
+pub(crate) fn extract_pending_content_blocks(data: &JsonValue) -> JsonValue {
+    match data {
+        JsonValue::Array(arr) => JsonValue::Array(arr.clone()),
+        JsonValue::Object(map) => match map.get("content") {
+            Some(JsonValue::Array(arr)) => JsonValue::Array(arr.clone()),
+            Some(JsonValue::String(text)) => json!([{ "type": "input_text", "text": text }]),
+            _ => map
+                .get("text")
+                .and_then(JsonValue::as_str)
+                .map(|text| json!([{ "type": "input_text", "text": text }]))
+                .unwrap_or_else(|| json!([])),
+        },
+        JsonValue::String(text) => json!([{ "type": "input_text", "text": text }]),
+        _ => json!([]),
+    }
+}
+
+/// Broadcast a newly persisted conversation item over the session's live SSE stream
+/// using the exact upstream Omnigent wire contract:
+/// - User `message` items emit `session.input.consumed` so live ChatPage tabs render
+///   Terminal-typed, MCP-sent, and cross-tab user queries immediately and promote
+///   optimistic composer bubbles without duplication.
+/// - All other items (assistant messages, tool calls/results, reasoning, errors, etc.)
+///   emit `response.output_item.done`.
+pub(crate) async fn publish_conversation_item_sse(
+    state: &AppState,
+    session_id: &str,
+    item: &rh_db::ConversationItem,
+    cleared_pending_id: Option<&str>,
+) {
+    let is_user_message = item.item_type == "message"
+        && item.data.get("role").and_then(JsonValue::as_str) == Some("user");
+    if is_user_message {
+        let mut inner = serde_json::Map::new();
+        inner.insert("item_id".to_string(), json!(item.id));
+        inner.insert("type".to_string(), json!(item.item_type));
+        inner.insert("data".to_string(), normalize_user_message_data(&item.data));
+        if let Some(ref cb) = item.created_by {
+            inner.insert("created_by".to_string(), json!(cb));
+        }
+        if let Some(pid) = cleared_pending_id {
+            inner.insert("cleared_pending_id".to_string(), json!(pid));
+        }
+        state
+            .publish_sse(
+                session_id,
+                crate::state::SseFrame {
+                    event_name: Some("session.input.consumed".to_string()),
+                    payload: json!({
+                        "type": "session.input.consumed",
+                        "data": JsonValue::Object(inner),
+                    }),
+                    terminal: false,
+                },
+            )
+            .await;
+    } else {
+        state
+            .publish_sse(
+                session_id,
+                crate::state::SseFrame {
+                    event_name: Some("response.output_item.done".to_string()),
+                    payload: json!({
+                        "type": "response.output_item.done",
+                        "item": item_to_json(item),
+                    }),
+                    terminal: false,
+                },
+            )
+            .await;
+    }
+}
+
 pub(crate) fn parse_sort_order(raw: Option<&str>) -> ServerResult<SortOrder> {
     match raw.unwrap_or("desc") {
         "asc" => Ok(SortOrder::Asc),

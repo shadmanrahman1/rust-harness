@@ -2866,3 +2866,186 @@ async fn antigravity_pty_transcript_sync_is_idempotent_and_clears_failed_status(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn chatpage_sse_emits_session_input_consumed_and_valid_snapshot_fields() {
+    let (cfg, dir) = temp_config("chatpage-sse-contract");
+    let state = Arc::new(AppState::from_config(cfg).unwrap());
+    state.live_runner.set_executable_override(
+        "antigravity-native",
+        dir.join("missing-agy").to_string_lossy().into_owned(),
+    );
+    let app = build_router(state.clone());
+
+    let (_, agents) = json_req(&app, "GET", "/v1/agents", None).await;
+    let agy_id = agents["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "antigravity-native-ui")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, created) = json_req(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(json!({
+            "title": "ChatPage SSE Contract",
+            "agent_id": agy_id,
+            "model_override": "gemini-4-hydrogen-high",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["id"].as_str().unwrap().to_string();
+
+    // Subscribe to the live SSE channel before posting / syncing items.
+    let tx = state.get_or_create_stream(&sid).await;
+    let mut rx = tx.subscribe();
+
+    // 1. User message posted with string content normalizes to input_text[] and emits session.input.consumed.
+    let (st, posted) = json_req(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/events"),
+        Some(json!({
+            "type": "message",
+            "data": { "role": "user", "content": "hello from chat" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let post_item_id = posted["item_id"].as_str().unwrap().to_string();
+
+    let frame = rx.recv().await.unwrap();
+    assert_eq!(frame.event_name.as_deref(), Some("session.input.consumed"));
+    assert_eq!(frame.payload["type"], "session.input.consumed");
+    assert_eq!(frame.payload["data"]["item_id"], post_item_id);
+    assert_eq!(frame.payload["data"]["type"], "message");
+    assert_eq!(frame.payload["data"]["data"]["role"], "user");
+    assert_eq!(
+        frame.payload["data"]["data"]["content"][0]["type"],
+        "input_text"
+    );
+    assert_eq!(
+        frame.payload["data"]["data"]["content"][0]["text"],
+        "hello from chat"
+    );
+
+    // 2. Terminal-typed Antigravity USER_INPUT + PLANNER_RESPONSE emits:
+    //    session.model, session.input.consumed (for user), response.output_item.done (for assistant).
+    let transcript_path = dir.join("transcript_full.jsonl");
+    let lines = [
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-06T16:00:00Z",
+            "content": "<USER_REQUEST>\ntyped in terminal\n</USER_REQUEST>"
+        }),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-06T16:00:05Z",
+            "model": "gemini-4-hydrogen-high",
+            "content": "Reply from terminal."
+        }),
+    ];
+    let body = lines
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&transcript_path, format!("{body}\n")).unwrap();
+
+    // Wait briefly in case the live turn spawned on POST finished or isn't running.
+    for _ in 0..20 {
+        if !state.live_runner.is_running(&sid).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    while rx.try_recv().is_ok() {}
+
+    let sync_res = rh_server::live_runner::sync_antigravity_transcript_once(
+        &state,
+        &sid,
+        "conv-ext-sse",
+        &transcript_path,
+        true,
+    )
+    .await;
+    assert_eq!(sync_res.appended_items, 2);
+
+    let mut frames = Vec::new();
+    while let Ok(f) = rx.try_recv() {
+        frames.push(f);
+    }
+    assert!(
+        frames.iter().any(|f| {
+            f.event_name.as_deref() == Some("session.model")
+                && f.payload["model"] == "gemini-4-hydrogen-high"
+        }),
+        "expected session.model SSE frame, got: {frames:?}"
+    );
+    let user_idx = frames
+        .iter()
+        .position(|f| {
+            f.event_name.as_deref() == Some("session.input.consumed")
+                && f.payload["data"]["data"]["role"] == "user"
+                && f.payload["data"]["data"]["content"][0]["text"] == "typed in terminal"
+        })
+        .expect("expected session.input.consumed SSE frame for terminal user query");
+    let asst_idx = frames
+        .iter()
+        .position(|f| {
+            f.event_name.as_deref() == Some("response.output_item.done")
+                && f.payload["item"]["role"] == "assistant"
+                && f.payload["item"]["content"][0]["text"] == "Reply from terminal."
+        })
+        .expect("expected response.output_item.done SSE frame for assistant reply");
+    assert!(
+        user_idx < asst_idx,
+        "terminal user query must arrive on SSE before assistant reply"
+    );
+
+    // 3. Snapshot returns llm_model, harness, and pending_inputs.content as MessageContentBlock[].
+    state
+        .pending_inputs
+        .write()
+        .await
+        .entry(rh_db::normalize_uuid(&sid))
+        .or_default()
+        .push(rh_server::state::PendingInputEntry {
+            pending_id: "pending_test_1".to_string(),
+            content: json!({
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "queued follow-up" }]
+            }),
+            created_by: Some("local".to_string()),
+            created_at: 1_700_000_000,
+        });
+
+    let (_, session) = json_req(&app, "GET", &format!("/v1/sessions/{sid}"), None).await;
+    assert_eq!(session["llm_model"], "gemini-4-hydrogen-high");
+    assert_eq!(session["harness"], "antigravity-native");
+    let pending = session["pending_inputs"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["pending_id"], "pending_test_1");
+    assert!(
+        pending[0]["content"].is_array(),
+        "pending_inputs.content must be MessageContentBlock[], got: {:?}",
+        pending[0]["content"]
+    );
+    assert_eq!(pending[0]["content"][0]["type"], "input_text");
+    assert_eq!(pending[0]["content"][0]["text"], "queued follow-up");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

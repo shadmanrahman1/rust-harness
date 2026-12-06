@@ -33,7 +33,9 @@ use tokio::sync::broadcast;
 use crate::error::{ServerError, ServerResult};
 use crate::routes_core::{
     ItemsQuery, ListQuery, compute_session_liveness, extract_and_validate_bundle,
-    infer_builtin_harness, item_to_json, native_wrapper_for_harness, parse_sort_order,
+    extract_pending_content_blocks, infer_builtin_harness, item_to_json,
+    native_wrapper_for_harness, normalize_user_message_data, parse_sort_order,
+    publish_conversation_item_sse,
 };
 use crate::state::{AppState, ElicitationVerdict, PendingElicitation, PendingInputEntry, SseFrame};
 
@@ -125,15 +127,29 @@ pub(crate) async fn session_to_response(
         Vec::new()
     };
 
-    let agent_name = match conv.agent_id.as_deref() {
-        Some(aid) => state.agents().get(aid).ok().flatten().map(|a| a.name),
-        None => None,
+    let (agent_name, resolved_harness) = match conv.agent_id.as_deref() {
+        Some(aid) => match state.agents().get(aid).ok().flatten() {
+            Some(agent) => {
+                let bundle_harness =
+                    crate::live_runner::load_agent_bundle(&state.artifact_dir, &agent)
+                        .and_then(|b| b.primary.harness);
+                let harness = conv
+                    .harness_override
+                    .clone()
+                    .or(bundle_harness)
+                    .or_else(|| infer_builtin_harness(&agent.name).map(str::to_string));
+                (Some(agent.name), harness)
+            }
+            None => (None, conv.harness_override.clone()),
+        },
+        None => (None, conv.harness_override.clone()),
     };
 
     let status = conv
         .live_status
         .clone()
         .unwrap_or_else(|| "idle".to_string());
+    let active_response_id = state.live_runner.active_response_id(&conv.id).await;
 
     let pending_elicitations: Vec<JsonValue> = {
         let guard = state.elicitations.read().await;
@@ -162,7 +178,7 @@ pub(crate) async fn session_to_response(
                     .map(|p| {
                         json!({
                             "pending_id": p.pending_id,
-                            "content": p.content,
+                            "content": extract_pending_content_blocks(&p.content),
                             "created_by": p.created_by,
                         })
                     })
@@ -198,6 +214,17 @@ pub(crate) async fn session_to_response(
     obj.insert("model_override".to_string(), json!(conv.model_override));
     obj.insert("reasoning_effort".to_string(), json!(conv.reasoning_effort));
     obj.insert("reported_model".to_string(), json!(conv.reported_model));
+    obj.insert(
+        "llm_model".to_string(),
+        json!(
+            conv.reported_model
+                .as_deref()
+                .or(conv.model_override.as_deref())
+        ),
+    );
+    obj.insert("harness".to_string(), json!(resolved_harness));
+    obj.insert("sub_agent_name".to_string(), json!(conv.sub_agent_name));
+    obj.insert("active_response_id".to_string(), json!(active_response_id));
     obj.insert(
         "cost_control_mode_override".to_string(),
         json!(conv.cost_control_mode_override),
@@ -1714,7 +1741,7 @@ async fn ingest_single_event(
                 let pending_id = format!("pending_{}", generate_uuid_hex());
                 let entry = PendingInputEntry {
                     pending_id: pending_id.clone(),
-                    content: data.clone(),
+                    content: normalize_user_message_data(&data),
                     created_by: Some("local".to_string()),
                     created_at: now_epoch(),
                 };
@@ -1744,6 +1771,9 @@ async fn ingest_single_event(
             }
             let is_user_msg = item_type == "message"
                 && item_data.get("role").and_then(JsonValue::as_str) == Some("user");
+            if is_user_msg {
+                item_data = normalize_user_message_data(&item_data);
+            }
             let prompt_text = if is_user_msg {
                 extract_prompt_text(&item_data)
             } else {
@@ -1765,20 +1795,7 @@ async fn ingest_single_event(
                 }],
             )?;
             let first = &appended[0];
-            let wire_item = item_to_json(first);
-            state
-                .publish_sse(
-                    &conv.id,
-                    SseFrame {
-                        event_name: Some("response.output_item.done".to_string()),
-                        payload: json!({
-                            "type": "response.output_item.done",
-                            "item": wire_item,
-                        }),
-                        terminal: false,
-                    },
-                )
-                .await;
+            publish_conversation_item_sse(state, &conv.id, first, None).await;
             if is_user_msg && !prompt_text.trim().is_empty() {
                 state
                     .live_runner
@@ -1808,32 +1825,27 @@ async fn ingest_single_event(
                 .or_else(|| data.get("id"))
                 .and_then(JsonValue::as_str)
                 .map(str::to_string);
+            let is_user_msg = item_type == "message"
+                && data.get("role").and_then(JsonValue::as_str) == Some("user");
+            let normalized_data = if is_user_msg {
+                normalize_user_message_data(data)
+            } else {
+                data.clone()
+            };
             let appended = state.conversations().append_items(
                 &conv.id,
                 &[NewConversationItem {
                     item_type,
                     status: Some("completed".to_string()),
                     response_id,
-                    data: data.clone(),
-                    created_by: Some("runner".to_string()),
+                    data: normalized_data,
+                    created_by: Some(if is_user_msg { "local" } else { "runner" }.to_string()),
                     stable_id,
                     replaces_pending_id: None,
                 }],
             )?;
             let first = &appended[0];
-            state
-                .publish_sse(
-                    &conv.id,
-                    SseFrame {
-                        event_name: Some("response.output_item.done".to_string()),
-                        payload: json!({
-                            "type": "response.output_item.done",
-                            "item": item_to_json(first),
-                        }),
-                        terminal: false,
-                    },
-                )
-                .await;
+            publish_conversation_item_sse(state, &conv.id, first, None).await;
             Ok(json!({ "queued": false, "item_id": first.id }))
         }
         "external_output_text_delta" => {

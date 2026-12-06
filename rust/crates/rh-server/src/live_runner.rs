@@ -15,7 +15,6 @@ use rh_core::{
 };
 use rh_db::{
     NewConversationItem, SortOrder, UpdateConversationParams, generate_uuid_hex, normalize_uuid,
-    now_epoch,
 };
 use rh_harnesses::acp::{AcpAdapter, AcpAgentConfig, split_command_tokens};
 use rh_harnesses::native::{
@@ -28,7 +27,7 @@ use rh_pty::{ProcessTreeGuard, PtySessionConfig, TerminalKey, TerminalSession, t
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
-use crate::routes_core::item_to_json;
+use crate::routes_core::{normalize_user_message_data, publish_conversation_item_sse};
 use crate::routes_resources::{publish_terminal_ready, session_workspace_path};
 use crate::routes_sessions::publish_child_session_update;
 use crate::state::{AppState, PendingInputEntry, SseFrame};
@@ -165,6 +164,7 @@ impl LoadedAgentBundle {
 struct ActiveTurnHandle {
     cancel_tx: watch::Sender<bool>,
     tree_guard: Arc<StdMutex<Option<ProcessTreeGuard>>>,
+    response_id: Arc<StdMutex<Option<String>>>,
 }
 
 /// Coordinates live harness subprocess/ACP execution for all sessions.
@@ -173,6 +173,10 @@ pub struct LiveRunnerManager {
     active: Mutex<HashMap<String, ActiveTurnHandle>>,
     executable_overrides: StdMutex<HashMap<String, String>>,
     antigravity_terminal_launch: Mutex<()>,
+    /// Per-session `(transcript_path, consumed_line_count)` watermark written by
+    /// shared-PTY Chat turns (`run_shared_antigravity_turn` / `run_shared_codex_turn`)
+    /// so background PTY transcript sync never duplicates lines already persisted by Chat.
+    transcript_watermarks: Mutex<HashMap<String, (PathBuf, usize)>>,
 }
 
 impl LiveRunnerManager {
@@ -199,6 +203,52 @@ impl LiveRunnerManager {
     pub async fn is_running(&self, session_id: &str) -> bool {
         let key = rh_db::normalize_uuid(session_id);
         self.active.lock().await.contains_key(&key)
+    }
+
+    /// Return the active response ID if a live turn is currently running for `session_id`.
+    pub async fn active_response_id(&self, session_id: &str) -> Option<String> {
+        let key = rh_db::normalize_uuid(session_id);
+        let guard = self.active.lock().await;
+        guard
+            .get(&key)
+            .and_then(|h| h.response_id.lock().ok().and_then(|slot| slot.clone()))
+    }
+
+    async fn set_active_response_id(&self, session_id: &str, response_id: Option<String>) {
+        let key = rh_db::normalize_uuid(session_id);
+        let guard = self.active.lock().await;
+        if let Some(handle) = guard.get(&key)
+            && let Ok(mut slot) = handle.response_id.lock()
+        {
+            *slot = response_id;
+        }
+    }
+
+    async fn record_transcript_watermark(
+        &self,
+        session_id: &str,
+        path: PathBuf,
+        line_count: usize,
+    ) {
+        let key = rh_db::normalize_uuid(session_id);
+        let mut guard = self.transcript_watermarks.lock().await;
+        match guard.get_mut(&key) {
+            Some((existing_path, existing_lines)) if *existing_path == path => {
+                *existing_lines = (*existing_lines).max(line_count);
+            }
+            _ => {
+                guard.insert(key, (path, line_count));
+            }
+        }
+    }
+
+    async fn transcript_watermark(&self, session_id: &str, path: &Path) -> Option<usize> {
+        let key = rh_db::normalize_uuid(session_id);
+        let guard = self.transcript_watermarks.lock().await;
+        guard
+            .get(&key)
+            .filter(|(p, _)| p == path)
+            .map(|(_, lines)| *lines)
     }
 
     /// Cancel an active turn (if any) and terminate its OS process tree.
@@ -259,6 +309,7 @@ impl LiveRunnerManager {
                 ActiveTurnHandle {
                     cancel_tx,
                     tree_guard: tree_guard.clone(),
+                    response_id: Arc::new(StdMutex::new(None)),
                 },
             );
         }
@@ -290,13 +341,8 @@ impl LiveRunnerManager {
                     break;
                 };
 
-                let mut item_data = entry.content.clone();
-                if let Some(obj) = item_data.as_object_mut() {
-                    obj.entry("type".to_string())
-                        .or_insert_with(|| json!("message"));
-                    obj.entry("role".to_string())
-                        .or_insert_with(|| json!("user"));
-                }
+                let item_data = normalize_user_message_data(&entry.content);
+                let pending_id = entry.pending_id;
                 let extracted = extract_text_from_message_data(&item_data);
                 if let Ok(appended) = state.conversations().append_items(
                     &key,
@@ -307,22 +353,11 @@ impl LiveRunnerManager {
                         data: item_data,
                         created_by: entry.created_by.or_else(|| Some("local".to_string())),
                         stable_id: None,
-                        replaces_pending_id: Some(entry.pending_id),
+                        replaces_pending_id: Some(pending_id.clone()),
                     }],
                 ) && let Some(first) = appended.first()
                 {
-                    state
-                        .publish_sse(
-                            &key,
-                            SseFrame {
-                                event_name: Some("response.output_item.done".to_string()),
-                                payload: json!({
-                                    "type": "response.output_item.done",
-                                    "item": item_to_json(first),
-                                }),
-                                terminal: false,
-                            },
-                        )
+                    publish_conversation_item_sse(&state, &key, first, Some(pending_id.as_str()))
                         .await;
                 }
                 if extracted.trim().is_empty() {
@@ -964,9 +999,6 @@ async fn run_single_turn(
         return false;
     };
 
-    let _ = state.metadata().set_live_status(session_id, "running");
-    emit_session_status(state, session_id, "running", false).await;
-
     let response_id = generate_uuid_hex();
     let model = conv
         .model_override
@@ -975,6 +1007,42 @@ async fn run_single_turn(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| profile.as_ref().and_then(|p| p.model.clone()));
+    state
+        .live_runner
+        .set_active_response_id(session_id, Some(response_id.clone()))
+        .await;
+    let _ = state.metadata().set_live_status(session_id, "running");
+    emit_session_status(
+        state,
+        session_id,
+        "running",
+        Some(&response_id),
+        None,
+        false,
+    )
+    .await;
+    let in_progress_model = model
+        .as_deref()
+        .or(conv.reported_model.as_deref())
+        .unwrap_or(harness.as_str());
+    state
+        .publish_sse(
+            session_id,
+            SseFrame {
+                event_name: Some("response.in_progress".to_string()),
+                payload: json!({
+                    "type": "response.in_progress",
+                    "response": {
+                        "id": response_id,
+                        "status": "in_progress",
+                        "model": in_progress_model,
+                        "conversation": { "id": session_id },
+                    },
+                }),
+                terminal: false,
+            },
+        )
+        .await;
     let effort = conv
         .reasoning_effort
         .as_deref()
@@ -1709,11 +1777,16 @@ async fn run_shared_antigravity_turn(
                         if let Some(model) = reply.model {
                             state.conversations().update_conversation(
                                 &conv.id, UpdateConversationParams {
-                                    reported_model: Some(model),
+                                    reported_model: Some(model.clone()),
                                     ..Default::default()
                                 },
                             )?;
+                            emit_session_model(state, &conv.id, &model).await;
                         }
+                        state
+                            .live_runner
+                            .record_transcript_watermark(&conv.id, path, transcript.lines().count())
+                            .await;
                         persist_assistant_message(state, &conv.id, response_id, &reply.text).await;
                         complete_turn_success(state, &conv.id, response_id, false).await;
                         return Ok(false);
@@ -2129,6 +2202,7 @@ async fn run_shared_codex_turn(
                             ..Default::default()
                         },
                     );
+                    emit_session_model(state, &conv.id, model).await;
                     persisted_model = Some(model.clone());
                 }
                 for (msg_id, text) in &parsed.agent_messages {
@@ -2173,6 +2247,14 @@ async fn run_shared_codex_turn(
                                     parsed.effort.as_deref(),
                                 )
                                 .map_err(|error| ServerError::conflict(error.to_string()))?;
+                            state
+                                .live_runner
+                                .record_transcript_watermark(
+                                    &conv.id,
+                                    path.clone(),
+                                    raw.lines().count(),
+                                )
+                                .await;
                             if !reply_text.is_empty() {
                                 persist_assistant_message(state, &conv.id, response_id, &reply_text)
                                     .await;
@@ -2353,6 +2435,7 @@ async fn execute_native_turn(
                             ..Default::default()
                         },
                     );
+                    emit_session_model(state, session_id, rm).await;
                     persisted_reported_model = true;
                 }
                 for ev in events {
@@ -2586,6 +2669,7 @@ async fn execute_acp_turn(
                 ..Default::default()
             },
         );
+        emit_session_model(state, session_id, rm).await;
     }
 
     let mut errs = Vec::new();
@@ -2743,6 +2827,7 @@ async fn execute_sdk_turn(
                 ..Default::default()
             },
         );
+        emit_session_model(state, session_id, rm).await;
     }
 
     let mut errs = Vec::new();
@@ -2869,6 +2954,34 @@ async fn handle_stream_event(
                 && let Ok(val) = serde_json::to_value(u)
             {
                 let _ = state.metadata().set_session_usage(session_id, &val);
+                let mut payload = serde_json::Map::new();
+                payload.insert("type".to_string(), json!("session.usage"));
+                payload.insert("conversation_id".to_string(), json!(session_id));
+                let mut has_metric = false;
+                if let Some(tokens) = val
+                    .get("total_tokens")
+                    .or_else(|| val.get("input_tokens"))
+                    .and_then(JsonValue::as_u64)
+                {
+                    payload.insert("context_tokens".to_string(), json!(tokens));
+                    has_metric = true;
+                }
+                if let Some(cost) = val.get("total_cost_usd").and_then(JsonValue::as_f64) {
+                    payload.insert("total_cost_usd".to_string(), json!(cost));
+                    has_metric = true;
+                }
+                if has_metric {
+                    state
+                        .publish_sse(
+                            session_id,
+                            SseFrame {
+                                event_name: Some("session.usage".to_string()),
+                                payload: JsonValue::Object(payload),
+                                terminal: false,
+                            },
+                        )
+                        .await;
+                }
             }
         }
         HarnessEvent::Error { message, .. } => {
@@ -2888,19 +3001,7 @@ async fn append_and_broadcast_item(
     if let Ok(appended) = state.conversations().append_items(session_id, &[item])
         && let Some(first) = appended.first()
     {
-        state
-            .publish_sse(
-                session_id,
-                SseFrame {
-                    event_name: Some("response.output_item.done".to_string()),
-                    payload: json!({
-                        "type": "response.output_item.done",
-                        "item": item_to_json(first),
-                    }),
-                    terminal: false,
-                },
-            )
-            .await;
+        publish_conversation_item_sse(state, session_id, first, None).await;
     }
 }
 
@@ -2936,6 +3037,10 @@ async fn complete_turn_success(
     response_id: &str,
     close_stream: bool,
 ) {
+    state
+        .live_runner
+        .set_active_response_id(session_id, None)
+        .await;
     let _ = state.metadata().set_live_status(session_id, "idle");
     state
         .publish_sse(
@@ -2950,7 +3055,15 @@ async fn complete_turn_success(
             },
         )
         .await;
-    emit_session_status(state, session_id, "idle", close_stream).await;
+    emit_session_status(
+        state,
+        session_id,
+        "idle",
+        Some(response_id),
+        None,
+        close_stream,
+    )
+    .await;
 }
 
 async fn persist_turn_error(
@@ -2959,17 +3072,22 @@ async fn persist_turn_error(
     response_id: &str,
     message: &str,
 ) {
+    state
+        .live_runner
+        .set_active_response_id(session_id, None)
+        .await;
     append_and_broadcast_item(
         state,
         session_id,
         NewConversationItem {
-            item_type: "message".to_string(),
-            status: Some("incomplete".to_string()),
+            item_type: "error".to_string(),
+            status: Some("failed".to_string()),
             response_id: response_id.to_string(),
             data: json!({
-                "type": "message",
-                "role": "assistant",
-                "content": [{ "type": "output_text", "text": format!("[error] {message}") }],
+                "type": "error",
+                "source": "runner",
+                "code": "turn_error",
+                "message": message,
             }),
             created_by: Some("runner".to_string()),
             stable_id: None,
@@ -2982,11 +3100,14 @@ async fn persist_turn_error(
         .publish_sse(
             session_id,
             SseFrame {
-                event_name: Some("error".to_string()),
+                event_name: Some("response.failed".to_string()),
                 payload: json!({
-                    "type": "error",
-                    "error": { "message": message },
-                    "timestamp": now_epoch(),
+                    "type": "response.failed",
+                    "response": {
+                        "id": response_id,
+                        "status": "failed",
+                        "error": { "code": "turn_error", "message": message },
+                    },
                 }),
                 terminal: false,
             },
@@ -2998,26 +3119,63 @@ async fn persist_turn_error(
         .ok()
         .flatten()
         .is_some_and(|conv| has_shared_native_terminal(state, &conv));
-    emit_session_status(state, session_id, "failed", !keep_stream).await;
+    emit_session_status(
+        state,
+        session_id,
+        "failed",
+        Some(response_id),
+        Some(("turn_error", message)),
+        !keep_stream,
+    )
+    .await;
+}
+
+async fn emit_session_model(state: &Arc<AppState>, session_id: &str, model: &str) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    state
+        .publish_sse(
+            session_id,
+            SseFrame {
+                event_name: Some("session.model".to_string()),
+                payload: json!({
+                    "type": "session.model",
+                    "conversation_id": session_id,
+                    "model": trimmed,
+                }),
+                terminal: false,
+            },
+        )
+        .await;
 }
 
 async fn emit_session_status(
     state: &Arc<AppState>,
     session_id: &str,
     status: &str,
+    response_id: Option<&str>,
+    error: Option<(&str, &str)>,
     terminal: bool,
 ) {
+    let mut payload = serde_json::Map::new();
+    payload.insert("type".to_string(), json!("session.status"));
+    payload.insert("conversation_id".to_string(), json!(session_id));
+    payload.insert("status".to_string(), json!(status));
+    payload.insert("data".to_string(), json!({ "status": status }));
+    if let Some(rid) = response_id {
+        payload.insert("response_id".to_string(), json!(rid));
+    }
+    if let Some((code, msg)) = error {
+        payload.insert("error".to_string(), json!({ "code": code, "message": msg }));
+    }
     state
         .publish_sse(
             session_id,
             SseFrame {
                 event_name: Some("session.status".to_string()),
-                payload: json!({
-                    "type": "session.status",
-                    "conversation_id": session_id,
-                    "status": status,
-                    "data": { "status": status },
-                }),
+                payload: JsonValue::Object(payload),
                 terminal,
             },
         )
@@ -3205,7 +3363,12 @@ async fn sync_antigravity_transcript_from_line(
             synced_ids.insert(norm_id);
             continue;
         }
-        if item.item_type == "message"
+        // Only match against pre-existing non-PTY DB items when scanning from line 0.
+        // When `min_line_index > 0`, every row at `line_idx >= min_line_index` is strictly
+        // newer than pre-attach history — counting earlier DB turns here would swallow
+        // legitimate repeated prompts typed in the Terminal (e.g. "continue", "yes", "ok").
+        if min_line_index == 0
+            && item.item_type == "message"
             && let Some(role) = item.data.get("role").and_then(JsonValue::as_str)
         {
             let text = extract_text_from_message_data(&item.data);
@@ -3338,6 +3501,7 @@ async fn sync_antigravity_transcript_from_line(
                     ..Default::default()
                 },
             );
+            emit_session_model(state, session_id, model).await;
             result.reported_model = Some(model.clone());
         }
     }
@@ -3349,19 +3513,7 @@ async fn sync_antigravity_transcript_from_line(
             let item_norm = normalize_uuid(&item.id);
             if synced_ids.insert(item_norm) {
                 result.appended_items += 1;
-                state
-                    .publish_sse(
-                        session_id,
-                        SseFrame {
-                            event_name: Some("response.output_item.done".to_string()),
-                            payload: json!({
-                                "type": "response.output_item.done",
-                                "item": item_to_json(item),
-                            }),
-                            terminal: false,
-                        },
-                    )
-                    .await;
+                publish_conversation_item_sse(state, session_id, item, None).await;
             }
         }
     }
@@ -3383,7 +3535,7 @@ async fn sync_antigravity_transcript_from_line(
         if should_update || result.appended_items > 0 || result.reported_model.is_some() {
             if should_update {
                 let _ = state.metadata().set_live_status(session_id, next_status);
-                emit_session_status(state, session_id, next_status, false).await;
+                emit_session_status(state, session_id, next_status, None, None, false).await;
                 result.latest_status = Some(next_status.to_string());
             } else {
                 state.broadcast_session_update(json!({
@@ -3395,6 +3547,13 @@ async fn sync_antigravity_transcript_from_line(
     }
 
     result
+}
+
+fn deterministic_codex_turn_uuid(ext_id: &str, turn_key: &str, suffix: &str) -> String {
+    let key = format!("codex_pty:{ext_id}:{turn_key}:{suffix}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
+        .simple()
+        .to_string()
 }
 
 fn spawn_antigravity_transcript_sync(
@@ -3411,7 +3570,7 @@ fn spawn_antigravity_transcript_sync(
             .list_items(&session_id, 1, None, None, SortOrder::Asc, None)
             .map(|p| !p.data.is_empty())
             .unwrap_or(false);
-        let min_line_index = if db_has_items {
+        let mut min_line_index = if db_has_items {
             resolve_agy_transcript_path(&bridge_dir, external_session_id.as_deref())
                 .and_then(|(_, path)| fs::read_to_string(path).ok())
                 .map(|raw| raw.lines().count())
@@ -3430,9 +3589,22 @@ fn spawn_antigravity_transcript_sync(
                 break;
             }
             let alive = term.is_alive();
+            if state.live_runner.is_running(&session_id).await {
+                if !alive {
+                    break;
+                }
+                continue;
+            }
             if let Some((ext_id, path)) =
                 resolve_agy_transcript_path(&bridge_dir, external_session_id.as_deref())
             {
+                if let Some(wm) = state
+                    .live_runner
+                    .transcript_watermark(&session_id, &path)
+                    .await
+                {
+                    min_line_index = min_line_index.max(wm);
+                }
                 let cur_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let changed =
                     last_path.as_ref() != Some(&path) || last_len != Some(cur_len) || !alive;
@@ -3531,6 +3703,13 @@ fn spawn_codex_transcript_sync(
                 }
             }
             if let (Some(ext_id), Some(path)) = (tracked_ext.as_deref(), tracked_path.as_deref()) {
+                if let Some(wm) = state
+                    .live_runner
+                    .transcript_watermark(&session_id, path)
+                    .await
+                {
+                    synced_lines = synced_lines.max(wm);
+                }
                 let cur_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                 if last_len != Some(cur_len) || !alive {
                     if let Ok(raw) = tokio::fs::read_to_string(path).await {
@@ -3543,6 +3722,12 @@ fn spawn_codex_transcript_sync(
                                 continue;
                             }
                             let payload = &row["payload"];
+                            let turn_key = payload["turn_id"]
+                                .as_str()
+                                .or_else(|| payload["turn_attribution"]["turn_id"].as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("line-{idx}"));
                             match payload["type"].as_str() {
                                 Some("thread_settings_applied") => {
                                     if let Some(m) = payload["thread_settings"]["model"].as_str()
@@ -3555,6 +3740,26 @@ fn spawn_codex_transcript_sync(
                                                 ..Default::default()
                                             },
                                         );
+                                        emit_session_model(&state, &session_id, m).await;
+                                    }
+                                }
+                                Some("task_started") => {
+                                    if alive {
+                                        let resp_id = deterministic_codex_turn_uuid(
+                                            ext_id, &turn_key, "resp",
+                                        );
+                                        let _ = state
+                                            .metadata()
+                                            .set_live_status(&session_id, "running");
+                                        emit_session_status(
+                                            &state,
+                                            &session_id,
+                                            "running",
+                                            Some(&resp_id),
+                                            None,
+                                            false,
+                                        )
+                                        .await;
                                     }
                                 }
                                 Some("item_completed")
@@ -3563,41 +3768,80 @@ fn spawn_codex_transcript_sync(
                                     let text =
                                         extract_codex_content_text(payload["item"].get("content"));
                                     if !text.is_empty() {
-                                        let sid = format!("codex-pty-u-{ext_id}-{idx}");
+                                        let sid = deterministic_codex_turn_uuid(
+                                            ext_id,
+                                            &format!("{turn_key}:{idx}"),
+                                            "user",
+                                        );
+                                        let resp_id = deterministic_codex_turn_uuid(
+                                            ext_id,
+                                            &format!("{turn_key}:{idx}"),
+                                            "resp_user",
+                                        );
                                         append_and_broadcast_item(
                                             &state,
                                             &session_id,
                                             NewConversationItem {
                                                 item_type: "message".to_string(),
                                                 status: Some("completed".to_string()),
-                                                response_id: format!("codex_pty_{ext_id}"),
+                                                response_id: resp_id,
                                                 data: json!({
                                                     "type": "message",
                                                     "role": "user",
                                                     "content": [{ "type": "input_text", "text": text }],
                                                 }),
-                                                created_by: Some("user".to_string()),
+                                                created_by: Some("local".to_string()),
                                                 stable_id: Some(sid),
                                                 replaces_pending_id: None,
                                             },
                                         )
                                         .await;
+                                        if alive {
+                                            let turn_resp_id = deterministic_codex_turn_uuid(
+                                                ext_id, &turn_key, "resp",
+                                            );
+                                            let _ = state
+                                                .metadata()
+                                                .set_live_status(&session_id, "running");
+                                            emit_session_status(
+                                                &state,
+                                                &session_id,
+                                                "running",
+                                                Some(&turn_resp_id),
+                                                None,
+                                                false,
+                                            )
+                                            .await;
+                                        }
                                     }
                                 }
                                 Some("task_complete") => {
-                                    if let Some(msg) = payload["last_agent_message"]
+                                    let resp_id =
+                                        deterministic_codex_turn_uuid(ext_id, &turn_key, "resp");
+                                    if let Some(err_msg) = payload["error"]["message"]
+                                        .as_str()
+                                        .or_else(|| payload["error"].as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        persist_turn_error(&state, &session_id, &resp_id, err_msg)
+                                            .await;
+                                    } else if let Some(msg) = payload["last_agent_message"]
                                         .as_str()
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty())
                                     {
-                                        let sid = format!("codex-pty-a-{ext_id}-{idx}");
+                                        let sid = deterministic_codex_turn_uuid(
+                                            ext_id,
+                                            &format!("{turn_key}:{idx}"),
+                                            "asst",
+                                        );
                                         append_and_broadcast_item(
                                             &state,
                                             &session_id,
                                             NewConversationItem {
                                                 item_type: "message".to_string(),
                                                 status: Some("completed".to_string()),
-                                                response_id: format!("codex_pty_{ext_id}"),
+                                                response_id: resp_id.clone(),
                                                 data: json!({
                                                     "type": "message",
                                                     "role": "assistant",
@@ -3609,11 +3853,35 @@ fn spawn_codex_transcript_sync(
                                             },
                                         )
                                         .await;
+                                        complete_turn_success(&state, &session_id, &resp_id, false)
+                                            .await;
+                                    } else {
                                         let _ =
                                             state.metadata().set_live_status(&session_id, "idle");
-                                        emit_session_status(&state, &session_id, "idle", false)
-                                            .await;
+                                        emit_session_status(
+                                            &state,
+                                            &session_id,
+                                            "idle",
+                                            Some(&resp_id),
+                                            None,
+                                            false,
+                                        )
+                                        .await;
                                     }
+                                }
+                                Some("turn_aborted") => {
+                                    let resp_id =
+                                        deterministic_codex_turn_uuid(ext_id, &turn_key, "resp");
+                                    let _ = state.metadata().set_live_status(&session_id, "idle");
+                                    emit_session_status(
+                                        &state,
+                                        &session_id,
+                                        "idle",
+                                        Some(&resp_id),
+                                        None,
+                                        false,
+                                    )
+                                    .await;
                                 }
                                 _ => {}
                             }
@@ -4120,6 +4388,148 @@ echo '{"method":"turn/completed","params":{}}'
                 .any(|it| it.data.to_string().contains("of inactivity")),
             "expected inactivity timeout error: {items2:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incremental_antigravity_sync_preserves_repeated_terminal_prompts() {
+        use rh_db::CreateConversationParams;
+
+        let dir = env::temp_dir().join(format!("rh-agy-repeat-{}", generate_uuid_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            database_uri: Some(format!("sqlite:///{}/chat.db", dir.display())),
+            artifact_dir: Some(dir.join("artifacts")),
+            config_home: Some(dir.join("config")),
+            data_dir: Some(dir.join("data")),
+            web_ui_dir: None,
+            base_path: String::new(),
+            auth_mode: "none".to_string(),
+            scheduler_enabled: false,
+            hide_cost: false,
+        };
+        let state = Arc::new(AppState::from_config(cfg).unwrap());
+        let conv = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                title: Some("Repeated Continue".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Pre-existing historical "continue" turn already persisted in SQLite.
+        state
+            .conversations()
+            .append_items(
+                &conv.id,
+                &[
+                    NewConversationItem {
+                        item_type: "message".to_string(),
+                        status: Some("completed".to_string()),
+                        response_id: generate_uuid_hex(),
+                        data: json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": "continue" }],
+                        }),
+                        created_by: Some("local".to_string()),
+                        stable_id: None,
+                        replaces_pending_id: None,
+                    },
+                    NewConversationItem {
+                        item_type: "message".to_string(),
+                        status: Some("completed".to_string()),
+                        response_id: generate_uuid_hex(),
+                        data: json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "Done." }],
+                        }),
+                        created_by: Some("runner".to_string()),
+                        stable_id: None,
+                        replaces_pending_id: None,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Transcript has lines 0..2 from before attach, and lines 2..4 typed in Terminal
+        // repeating the exact same "continue" prompt and "Done." reply.
+        let transcript_path = dir.join("transcript_full.jsonl");
+        let lines = [
+            json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": "2026-12-06T16:00:00Z",
+                "content": "<USER_REQUEST>\ncontinue\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": "2026-12-06T16:00:05Z",
+                "content": "Done."
+            }),
+            json!({
+                "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": "2026-12-06T16:01:00Z",
+                "content": "<USER_REQUEST>\ncontinue\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": "2026-12-06T16:01:05Z",
+                "content": "Done."
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&transcript_path, format!("{body}\n")).unwrap();
+
+        let tx = state.get_or_create_stream(&conv.id).await;
+        let mut rx = tx.subscribe();
+
+        // Incremental sync starting at min_line_index = 2 MUST NOT swallow the repeated "continue".
+        let res = sync_antigravity_transcript_from_line(
+            &state,
+            &conv.id,
+            "conv-ext-repeat",
+            &transcript_path,
+            true,
+            2,
+        )
+        .await;
+        assert_eq!(res.appended_items, 2);
+
+        // Re-running with the same min_line_index is still idempotent via deterministic step UUIDs.
+        let res2 = sync_antigravity_transcript_from_line(
+            &state,
+            &conv.id,
+            "conv-ext-repeat",
+            &transcript_path,
+            true,
+            2,
+        )
+        .await;
+        assert_eq!(res2.appended_items, 0);
+
+        let first_frame = rx.try_recv().unwrap();
+        assert_eq!(
+            first_frame.event_name.as_deref(),
+            Some("session.input.consumed")
+        );
+        assert_eq!(
+            first_frame.payload["data"]["data"]["content"][0]["text"],
+            "continue"
+        );
+        let second_frame = rx.try_recv().unwrap();
+        assert_eq!(
+            second_frame.event_name.as_deref(),
+            Some("response.output_item.done")
+        );
+        assert_eq!(second_frame.payload["item"]["content"][0]["text"], "Done.");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
