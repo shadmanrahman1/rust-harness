@@ -173,10 +173,12 @@ pub struct LiveRunnerManager {
     active: Mutex<HashMap<String, ActiveTurnHandle>>,
     executable_overrides: StdMutex<HashMap<String, String>>,
     antigravity_terminal_launch: Mutex<()>,
-    /// Per-session `(transcript_path, consumed_line_count)` watermark written by
-    /// shared-PTY Chat turns (`run_shared_antigravity_turn` / `run_shared_codex_turn`)
-    /// so background PTY transcript sync never duplicates lines already persisted by Chat.
-    transcript_watermarks: Mutex<HashMap<String, (PathBuf, usize)>>,
+    /// Normalized prompt prefixes recently injected from Chat into a shared native PTY
+    /// so the continuous background mirror does not duplicate Chat-persisted user messages.
+    injected_prompts: Mutex<HashMap<String, Vec<String>>>,
+    /// Last timestamp a Chat prompt was injected into a shared native PTY (guards against
+    /// premature RPC-IDLE closure before the CLI transitions to RUNNING).
+    last_inject_at: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 impl LiveRunnerManager {
@@ -224,31 +226,47 @@ impl LiveRunnerManager {
         }
     }
 
-    async fn record_transcript_watermark(
-        &self,
-        session_id: &str,
-        path: PathBuf,
-        line_count: usize,
-    ) {
+    async fn record_injected_prompt(&self, session_id: &str, prompt: &str) {
         let key = rh_db::normalize_uuid(session_id);
-        let mut guard = self.transcript_watermarks.lock().await;
-        match guard.get_mut(&key) {
-            Some((existing_path, existing_lines)) if *existing_path == path => {
-                *existing_lines = (*existing_lines).max(line_count);
-            }
-            _ => {
-                guard.insert(key, (path, line_count));
+        let prefix = norm_msg_prefix(&prompt.replace("\r\n", "\n").replace('\r', "\n"));
+        if !prefix.is_empty() {
+            let mut guard = self.injected_prompts.lock().await;
+            let list = guard.entry(key.clone()).or_default();
+            list.push(prefix);
+            if list.len() > 32 {
+                let overflow = list.len() - 32;
+                list.drain(..overflow);
             }
         }
+        self.last_inject_at
+            .lock()
+            .await
+            .insert(key, tokio::time::Instant::now());
     }
 
-    async fn transcript_watermark(&self, session_id: &str, path: &Path) -> Option<usize> {
+    async fn consume_injected_prompt(&self, session_id: &str, text: &str) -> bool {
         let key = rh_db::normalize_uuid(session_id);
-        let guard = self.transcript_watermarks.lock().await;
-        guard
+        let prefix = norm_msg_prefix(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        if prefix.is_empty() {
+            return false;
+        }
+        let mut guard = self.injected_prompts.lock().await;
+        if let Some(list) = guard.get_mut(&key)
+            && let Some(pos) = list.iter().position(|p| p == &prefix)
+        {
+            list.remove(pos);
+            return true;
+        }
+        false
+    }
+
+    async fn last_inject_elapsed(&self, session_id: &str) -> Option<Duration> {
+        let key = rh_db::normalize_uuid(session_id);
+        self.last_inject_at
+            .lock()
+            .await
             .get(&key)
-            .filter(|(p, _)| p == path)
-            .map(|(_, lines)| *lines)
+            .map(tokio::time::Instant::elapsed)
     }
 
     /// Cancel an active turn (if any) and terminate its OS process tree.
@@ -932,6 +950,14 @@ async fn open_native_terminal_with_prompt(
                 .extend(["--model".to_owned(), pin.requested_model]);
         }
     }
+    let agy_csrf_token = command
+        .argv
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--csrf_token=").map(str::to_owned));
+    let agy_log_file = command
+        .argv
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--log-file=").map(PathBuf::from));
     ensure_local_bin_in_path(&mut command.env);
     let config = PtySessionConfig {
         program: command.executable,
@@ -962,6 +988,8 @@ async fn open_native_terminal_with_prompt(
             conv.id.clone(),
             bridge_dir,
             ext_id_for_sync,
+            agy_csrf_token,
+            agy_log_file,
             key_for_sync,
             started.id,
         );
@@ -1119,16 +1147,7 @@ async fn run_single_turn(
         && NativeCliKind::from_harness_id(&harness) == Some(NativeCliKind::Antigravity)
         && req.system_prompt.is_none()
     {
-        let outcome = run_shared_antigravity_turn(
-            state,
-            &conv,
-            &req,
-            &response_id,
-            cancel_rx,
-            inactivity_timeout,
-            max_turn_timeout,
-        )
-        .await;
+        let outcome = run_shared_antigravity_turn(state, &conv, &req, cancel_rx).await;
         return match outcome {
             Ok(cancelled) => cancelled,
             Err(error) => {
@@ -1142,16 +1161,7 @@ async fn run_single_turn(
         && NativeCliKind::from_harness_id(&harness) == Some(NativeCliKind::Codex)
         && req.system_prompt.is_none()
     {
-        let outcome = run_shared_codex_turn(
-            state,
-            &conv,
-            &req,
-            &response_id,
-            cancel_rx,
-            inactivity_timeout,
-            max_turn_timeout,
-        )
-        .await;
+        let outcome = run_shared_codex_turn(state, &conv, &req, cancel_rx).await;
         return match outcome {
             Ok(cancelled) => cancelled,
             Err(error) => {
@@ -1390,6 +1400,21 @@ fn prepare_antigravity_bridge_dir(
             let src = real_gemini.join(rel);
             if src.is_file() {
                 let dst = iso_gemini.join(rel);
+                let is_auth_file = matches!(
+                    rel,
+                    "oauth_creds.json"
+                        | "google_accounts.json"
+                        | "antigravity-cli/antigravity-oauth-token"
+                );
+                if is_auth_file && dst.is_file() {
+                    let src_mtime = fs::metadata(&src).and_then(|m| m.modified()).ok();
+                    let dst_mtime = fs::metadata(&dst).and_then(|m| m.modified()).ok();
+                    if let (Some(sm), Some(dm)) = (src_mtime, dst_mtime)
+                        && dm >= sm
+                    {
+                        continue;
+                    }
+                }
                 if let Some(parent) = dst.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -1609,6 +1634,31 @@ pub(crate) fn has_shared_native_terminal(state: &AppState, conv: &rh_db::Convers
                 .is_some_and(|terminal| terminal.is_alive()))
 }
 
+/// Send an interrupt (`Esc`) to an active shared native CLI terminal (Antigravity or Codex)
+/// so clicking Stop in Chat cancels BOTH Chat-initiated and Terminal-initiated turns.
+pub(crate) fn interrupt_shared_native_terminal(
+    state: &AppState,
+    conv: &rh_db::Conversation,
+) -> bool {
+    if uses_shared_antigravity_terminal(state, conv)
+        && let Some(term) = state
+            .terminals
+            .get(&TerminalKey::new(&conv.id, "antigravity", "main"))
+            .filter(|t| t.is_alive())
+    {
+        return term.write_input(b"\x1b").is_ok();
+    }
+    if uses_shared_codex_terminal(state, conv)
+        && let Some(term) = state
+            .terminals
+            .get(&TerminalKey::new(&conv.id, "codex", "main"))
+            .filter(|t| t.is_alive())
+    {
+        return term.write_input(b"\x1b").is_ok();
+    }
+    false
+}
+
 fn append_terminal_output(recent: &mut Vec<u8>, bytes: &[u8]) {
     recent.extend_from_slice(bytes);
     if recent.len() > AGY_FOOTER_WINDOW {
@@ -1625,54 +1675,17 @@ fn antigravity_footer(recent: &[u8]) -> Option<bool> {
     }
 }
 
-struct SharedAntigravityReply {
-    text: String,
-    model: Option<String>,
-    effort: Option<String>,
-}
-
-fn matching_antigravity_reply(
-    transcript: &str,
-    first_line: usize,
-    prompt: &str,
-) -> Option<SharedAntigravityReply> {
-    let mut matched = false;
-    let mut reply = None;
-    for line in transcript.lines().skip(first_line) {
-        let Ok(row) = serde_json::from_str::<JsonValue>(line) else {
-            continue;
-        };
-        let content = row["content"].as_str().unwrap_or("").trim();
-        match (row["type"].as_str(), row["source"].as_str()) {
-            (Some("USER_INPUT"), Some("USER_EXPLICIT")) => {
-                if reply.is_some() {
-                    return reply;
-                }
-                matched = extract_agy_user_request(content).replace("\r\n", "\n") == prompt.trim();
-            }
-            (Some("PLANNER_RESPONSE"), Some("MODEL")) if matched => {
-                reply = (row["status"] == "DONE" && !content.is_empty()).then(|| {
-                    SharedAntigravityReply {
-                        text: content.to_owned(),
-                        model: row["model"].as_str().map(str::to_owned),
-                        effort: row["effort"].as_str().map(str::to_owned),
-                    }
-                });
-            }
-            _ => {}
-        }
-    }
-    reply
-}
-
+/// Deliver a Chat prompt into the live Antigravity PTY and return immediately.
+///
+/// Matches upstream Omnigent's single-reader architecture: the continuous background mirror
+/// (`spawn_antigravity_transcript_sync`) owns ALL transcript mirroring (intermediate updates,
+/// CLI-typed follow-ups, final replies, and authoritative `GetAllCascadeTrajectories` status)
+/// so Chat and CLI stay 100% simultaneous without ever deadlocking.
 async fn run_shared_antigravity_turn(
     state: &Arc<AppState>,
     conv: &rh_db::Conversation,
     req: &HarnessLaunchRequest,
-    response_id: &str,
     cancel_rx: &mut watch::Receiver<bool>,
-    inactivity_timeout: Duration,
-    max_turn_timeout: Duration,
 ) -> ServerResult<bool> {
     let prompt = req.prompt.replace("\r\n", "\n").replace('\r', "\n");
     if prompt
@@ -1684,24 +1697,26 @@ async fn run_shared_antigravity_turn(
         ));
     }
     let opened = open_native_terminal(state, conv, true).await?;
-    let bridge_dir = opened
+    let _bridge_dir = opened
         .bridge_dir
         .ok_or_else(|| ServerError::conflict("the Antigravity transcript bridge is unavailable"))?;
     let terminal = opened.terminal;
-    let (snapshot, _, mut output) = terminal.attach();
-    let mut recent = Vec::with_capacity(AGY_FOOTER_WINDOW);
-    append_terminal_output(&mut recent, &snapshot);
-    let ready = tokio::time::sleep(Duration::from_secs(20));
-    tokio::pin!(ready);
-    while antigravity_footer(&recent).is_none() {
-        tokio::select! {
-            _ = cancel_rx.changed() => return Ok(true),
-            _ = &mut ready => return Err(ServerError::conflict(
-                "the Antigravity composer did not become ready. Open Terminal to check its prompt",
-            )),
-            chunk = output.recv() => {
-                let chunk = chunk.map_err(|_| ServerError::conflict("the Antigravity terminal became unavailable"))?;
-                append_terminal_output(&mut recent, &chunk.data);
+    if !opened.already_connected {
+        let (snapshot, _, mut output) = terminal.attach();
+        let mut recent = Vec::with_capacity(AGY_FOOTER_WINDOW);
+        append_terminal_output(&mut recent, &snapshot);
+        let ready = tokio::time::sleep(Duration::from_secs(20));
+        tokio::pin!(ready);
+        while antigravity_footer(&recent).is_none() {
+            tokio::select! {
+                _ = cancel_rx.changed() => return Ok(true),
+                _ = &mut ready => return Err(ServerError::conflict(
+                    "the Antigravity composer did not become ready. Open Terminal to check its prompt",
+                )),
+                chunk = output.recv() => {
+                    let chunk = chunk.map_err(|_| ServerError::conflict("the Antigravity terminal became unavailable"))?;
+                    append_terminal_output(&mut recent, &chunk.data);
+                }
             }
         }
     }
@@ -1709,24 +1724,13 @@ async fn run_shared_antigravity_turn(
         return Ok(true);
     }
 
-    let external_id = state
-        .conversations()
-        .get_conversation(&conv.id)?
-        .and_then(|current| current.external_session_id);
-    let baseline = if let Some((_, path)) =
-        resolve_agy_transcript_path(&bridge_dir, external_id.as_deref())
-    {
-        let lines = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(|error| {
-                ServerError::conflict(format!("cannot read the Antigravity transcript: {error}"))
-            })?
-            .lines()
-            .count();
-        Some((path, lines))
-    } else {
-        None
-    };
+    // Record the injected prompt BEFORE pasting so the live mirror recognizes the transcript
+    // echo of this Chat message and avoids emitting a duplicate user bubble.
+    state
+        .live_runner
+        .record_injected_prompt(&conv.id, &prompt)
+        .await;
+
     // Bracketed paste keeps a multiline Chat prompt as one composer entry.
     terminal.write_input(format!("\x1b[200~{prompt}\x1b[201~").as_bytes())?;
     tokio::select! {
@@ -1737,68 +1741,7 @@ async fn run_shared_antigravity_turn(
         _ = tokio::time::sleep(Duration::from_millis(120)) => {}
     }
     terminal.write_input(b"\r")?;
-    recent.clear();
-
-    let hard_deadline = tokio::time::sleep(max_turn_timeout);
-    let inactive_deadline = tokio::time::sleep(inactivity_timeout);
-    tokio::pin!(hard_deadline, inactive_deadline);
-    let mut check = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                let _ = terminal.write_input(b"\x1b");
-                return Ok(true);
-            }
-            _ = &mut hard_deadline => break,
-            _ = &mut inactive_deadline => break,
-            chunk = output.recv() => {
-                if let Ok(chunk) = chunk {
-                    append_terminal_output(&mut recent, &chunk.data);
-                    inactive_deadline.as_mut().reset(tokio::time::Instant::now() + inactivity_timeout);
-                } else if !terminal.is_alive() {
-                    return Err(ServerError::conflict("the Antigravity terminal exited during the turn"));
-                }
-            }
-            _ = check.tick() => {
-                if !terminal.is_alive() {
-                    return Err(ServerError::conflict("the Antigravity terminal exited during the turn"));
-                }
-                if antigravity_footer(&recent) == Some(true)
-                    && let Some((ext_id, path)) = resolve_agy_transcript_path(&bridge_dir, external_id.as_deref())
-                    && let Ok(transcript) = tokio::fs::read_to_string(&path).await
-                {
-                    let first_line = baseline.as_ref().filter(|(prior, _)| *prior == path)
-                        .map_or(0, |(_, lines)| *lines);
-                    if let Some(reply) = matching_antigravity_reply(&transcript, first_line, &prompt) {
-                        let mut receipt = HarnessTurnReceipt::from_request(req);
-                        receipt.finalize_identity(reply.model.as_deref(), reply.effort.as_deref())
-                            .map_err(|error| ServerError::conflict(error.to_string()))?;
-                        state.metadata().set_external_session_id(&conv.id, &ext_id)?;
-                        if let Some(model) = reply.model {
-                            state.conversations().update_conversation(
-                                &conv.id, UpdateConversationParams {
-                                    reported_model: Some(model.clone()),
-                                    ..Default::default()
-                                },
-                            )?;
-                            emit_session_model(state, &conv.id, &model).await;
-                        }
-                        state
-                            .live_runner
-                            .record_transcript_watermark(&conv.id, path, transcript.lines().count())
-                            .await;
-                        persist_assistant_message(state, &conv.id, response_id, &reply.text).await;
-                        complete_turn_success(state, &conv.id, response_id, false).await;
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-    }
-    let _ = terminal.write_input(b"\x1b");
-    Err(ServerError::conflict(
-        "the shared Antigravity turn timed out before reporting a reply",
-    ))
+    Ok(false)
 }
 
 fn codex_home_dir() -> Option<PathBuf> {
@@ -2090,14 +2033,16 @@ fn parse_codex_rollout_turn(
     state
 }
 
+/// Deliver a Chat prompt into the live Codex PTY and return immediately.
+///
+/// Matches upstream Omnigent's single-reader architecture: `spawn_codex_transcript_sync`
+/// continuously mirrors every UserMessage, intermediate AgentMessage, task_complete, and
+/// turn_aborted event from Codex's rollout JSONL into Chat in real time.
 async fn run_shared_codex_turn(
     state: &Arc<AppState>,
     conv: &rh_db::Conversation,
     req: &HarnessLaunchRequest,
-    response_id: &str,
     cancel_rx: &mut watch::Receiver<bool>,
-    inactivity_timeout: Duration,
-    max_turn_timeout: Duration,
 ) -> ServerResult<bool> {
     let prompt = req.prompt.replace("\r\n", "\n").replace('\r', "\n");
     if prompt
@@ -2108,25 +2053,16 @@ async fn run_shared_codex_turn(
             "Chat prompt contains terminal control characters",
         ));
     }
-    let codex_home = codex_home_dir()
-        .ok_or_else(|| ServerError::conflict("cannot resolve CODEX_HOME for shared Codex turn"))?;
-    let existing_ext_id = state
-        .conversations()
-        .get_conversation(&conv.id)?
-        .and_then(|c| c.external_session_id)
-        .filter(|s| !s.trim().is_empty());
 
-    let pre_existing_rollouts: std::collections::HashSet<PathBuf> =
-        list_codex_rollout_files(&codex_home).into_iter().collect();
-    let baseline: Option<(String, PathBuf, usize)> = existing_ext_id.as_deref().and_then(|ext| {
-        let path = find_codex_rollout_by_id(&codex_home, ext)?;
-        let lines = fs::read_to_string(&path).ok()?.lines().count();
-        Some((ext.to_owned(), path, lines))
-    });
+    // Record injected prompt BEFORE launching/pasting so `spawn_codex_transcript_sync`
+    // recognizes the rollout's `UserMessage` echo and does not duplicate the Chat bubble.
+    state
+        .live_runner
+        .record_injected_prompt(&conv.id, &prompt)
+        .await;
 
     let opened = open_native_terminal_with_prompt(state, conv, true, Some(&prompt)).await?;
     let terminal = opened.terminal;
-    let (_, _, mut output) = terminal.attach();
 
     if opened.already_connected {
         terminal.write_input(format!("\x1b[200~{prompt}\x1b[201~").as_bytes())?;
@@ -2139,138 +2075,7 @@ async fn run_shared_codex_turn(
         }
         terminal.write_input(b"\r")?;
     }
-
-    let mut tracked_rollout = baseline;
-    let mut persisted_ext = existing_ext_id.is_some();
-    let mut persisted_model: Option<String> = None;
-    let mut streamed_msg_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    let hard_deadline = tokio::time::sleep(max_turn_timeout);
-    let inactive_deadline = tokio::time::sleep(inactivity_timeout);
-    tokio::pin!(hard_deadline, inactive_deadline);
-    let mut check = tokio::time::interval(Duration::from_millis(250));
-
-    loop {
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                let _ = terminal.write_input(b"\x1b");
-                return Ok(true);
-            }
-            _ = &mut hard_deadline => break,
-            _ = &mut inactive_deadline => break,
-            chunk = output.recv() => {
-                if chunk.is_ok() {
-                    inactive_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + inactivity_timeout);
-                } else if !terminal.is_alive() {
-                    return Err(ServerError::conflict("the Codex terminal exited during the turn"));
-                }
-            }
-            _ = check.tick() => {
-                if !terminal.is_alive() {
-                    return Err(ServerError::conflict("the Codex terminal exited during the turn"));
-                }
-                if tracked_rollout.is_none()
-                    && let Some((tid, path)) = discover_new_codex_rollout(
-                        &codex_home,
-                        &pre_existing_rollouts,
-                        req.cwd.as_deref(),
-                        &prompt,
-                    )
-                {
-                    tracked_rollout = Some((tid, path, 0));
-                }
-                let Some((ref tid, ref path, first_line)) = tracked_rollout else {
-                    continue;
-                };
-                if !persisted_ext {
-                    let _ = state.metadata().set_external_session_id(&conv.id, tid);
-                    persisted_ext = true;
-                }
-                let Ok(raw) = tokio::fs::read_to_string(path).await else {
-                    continue;
-                };
-                let parsed = parse_codex_rollout_turn(&raw, first_line, &prompt);
-                if let Some(ref model) = parsed.model
-                    && persisted_model.as_deref() != Some(model.as_str())
-                {
-                    let _ = state.conversations().update_conversation(
-                        &conv.id,
-                        UpdateConversationParams {
-                            reported_model: Some(model.clone()),
-                            ..Default::default()
-                        },
-                    );
-                    emit_session_model(state, &conv.id, model).await;
-                    persisted_model = Some(model.clone());
-                }
-                for (msg_id, text) in &parsed.agent_messages {
-                    if streamed_msg_ids.insert(msg_id.clone()) {
-                        inactive_deadline
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + inactivity_timeout);
-                        let delta = if streamed_msg_ids.len() == 1 {
-                            text.clone()
-                        } else {
-                            format!("\n\n{text}")
-                        };
-                        state
-                            .publish_sse(
-                                &conv.id,
-                                SseFrame {
-                                    event_name: Some("response.output_text.delta".to_string()),
-                                    payload: json!({
-                                        "type": "response.output_text.delta",
-                                        "delta": delta,
-                                        "response_id": response_id,
-                                    }),
-                                    terminal: false,
-                                },
-                            )
-                            .await;
-                    }
-                }
-                if let Some(outcome) = parsed.outcome {
-                    match outcome {
-                        CodexTurnOutcome::Error(err_msg) => {
-                            return Err(ServerError::conflict(err_msg));
-                        }
-                        CodexTurnOutcome::Aborted => {
-                            return Ok(true);
-                        }
-                        CodexTurnOutcome::Completed(reply_text) => {
-                            let mut receipt = HarnessTurnReceipt::from_request(req);
-                            receipt
-                                .finalize_identity(
-                                    parsed.model.as_deref().or(persisted_model.as_deref()),
-                                    parsed.effort.as_deref(),
-                                )
-                                .map_err(|error| ServerError::conflict(error.to_string()))?;
-                            state
-                                .live_runner
-                                .record_transcript_watermark(
-                                    &conv.id,
-                                    path.clone(),
-                                    raw.lines().count(),
-                                )
-                                .await;
-                            if !reply_text.is_empty() {
-                                persist_assistant_message(state, &conv.id, response_id, &reply_text)
-                                    .await;
-                            }
-                            complete_turn_success(state, &conv.id, response_id, false).await;
-                            return Ok(false);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let _ = terminal.write_input(b"\x1b");
-    Err(ServerError::conflict(
-        "the shared Codex turn timed out before reporting a reply",
-    ))
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3277,10 +3082,21 @@ pub async fn sync_antigravity_transcript_once(
     transcript_path: &Path,
     pty_alive: bool,
 ) -> AgyTranscriptSyncResult {
-    sync_antigravity_transcript_from_line(state, session_id, ext_id, transcript_path, pty_alive, 0)
-        .await
+    let mut suppressed = HashSet::new();
+    sync_antigravity_transcript_slice(
+        state,
+        session_id,
+        ext_id,
+        transcript_path,
+        pty_alive,
+        0,
+        &mut suppressed,
+        None,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn sync_antigravity_transcript_from_line(
     state: &Arc<AppState>,
     session_id: &str,
@@ -3289,10 +3105,32 @@ async fn sync_antigravity_transcript_from_line(
     pty_alive: bool,
     min_line_index: usize,
 ) -> AgyTranscriptSyncResult {
+    let mut suppressed = HashSet::new();
+    sync_antigravity_transcript_slice(
+        state,
+        session_id,
+        ext_id,
+        transcript_path,
+        pty_alive,
+        min_line_index,
+        &mut suppressed,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_antigravity_transcript_slice(
+    state: &Arc<AppState>,
+    session_id: &str,
+    ext_id: &str,
+    transcript_path: &Path,
+    pty_alive: bool,
+    min_line_index: usize,
+    suppressed_step_ids: &mut HashSet<String>,
+    authoritative_cascade_status: Option<&str>,
+) -> AgyTranscriptSyncResult {
     let mut result = AgyTranscriptSyncResult::default();
-    if state.live_runner.is_running(session_id).await {
-        return result;
-    }
     let Ok(raw) = fs::read_to_string(transcript_path) else {
         return result;
     };
@@ -3383,6 +3221,7 @@ async fn sync_antigravity_transcript_from_line(
     let mut to_append: Vec<NewConversationItem> = Vec::new();
     let mut latest_model: Option<String> = None;
     let mut latest_turn_phase: Option<&'static str> = None;
+    let mut appended_assistant = false;
 
     for (idx, row) in rows.iter().enumerate() {
         let step_index = row
@@ -3413,7 +3252,20 @@ async fn sync_antigravity_transcript_from_line(
                 continue;
             }
             let sid = deterministic_agy_step_uuid(ext_id, step_index, &disc, "user");
+            if suppressed_step_ids.contains(&sid) {
+                continue;
+            }
             if !synced_ids.contains(&sid) {
+                // If this USER_INPUT is the transcript echo of a Chat-injected prompt,
+                // Chat already persisted & broadcast `session.input.consumed` for it.
+                if state
+                    .live_runner
+                    .consume_injected_prompt(session_id, &text)
+                    .await
+                {
+                    suppressed_step_ids.insert(sid);
+                    continue;
+                }
                 to_append.push(NewConversationItem {
                     item_type: "message".to_string(),
                     status: Some("completed".to_string()),
@@ -3463,6 +3315,7 @@ async fn sync_antigravity_transcript_from_line(
                 }
                 let asst_sid = deterministic_agy_step_uuid(ext_id, step_index, &disc, "asst");
                 if !synced_ids.contains(&asst_sid) {
+                    appended_assistant = true;
                     to_append.push(NewConversationItem {
                         item_type: "message".to_string(),
                         status: Some("completed".to_string()),
@@ -3506,6 +3359,7 @@ async fn sync_antigravity_transcript_from_line(
         }
     }
 
+    let mut last_asst_resp_id: Option<String> = None;
     if !to_append.is_empty()
         && let Ok(appended) = state.conversations().append_items(session_id, &to_append)
     {
@@ -3513,15 +3367,26 @@ async fn sync_antigravity_transcript_from_line(
             let item_norm = normalize_uuid(&item.id);
             if synced_ids.insert(item_norm) {
                 result.appended_items += 1;
+                if item.item_type == "message"
+                    && item.data.get("role").and_then(JsonValue::as_str) == Some("assistant")
+                {
+                    last_asst_resp_id = Some(item.response_id.clone());
+                }
                 publish_conversation_item_sse(state, session_id, item, None).await;
             }
         }
     }
 
-    let desired_status = match latest_turn_phase {
-        Some("running") if pty_alive => Some("running"),
-        Some("idle") => Some("idle"),
-        _ => None,
+    // When agy's own connect-RPC reports CASCADE_RUN_STATUS_*, defer status transitions
+    // to that authoritative signal; otherwise fall back to transcript phase heuristics.
+    let desired_status = match authoritative_cascade_status {
+        Some("CASCADE_RUN_STATUS_RUNNING") if pty_alive => Some("running"),
+        Some("CASCADE_RUN_STATUS_IDLE") => Some("idle"),
+        _ => match latest_turn_phase {
+            Some("running") if pty_alive => Some("running"),
+            Some("idle") => Some("idle"),
+            _ => None,
+        },
     };
     if let Some(next_status) = desired_status
         && let Ok(Some(conv)) = state.conversations().get_conversation(session_id)
@@ -3530,12 +3395,23 @@ async fn sync_antigravity_transcript_from_line(
         let should_update = if next_status == "idle" {
             current != "idle"
         } else {
-            current != "running" && result.appended_items > 0
+            current != "running"
+                && (result.appended_items > 0
+                    || authoritative_cascade_status == Some("CASCADE_RUN_STATUS_RUNNING"))
         };
         if should_update || result.appended_items > 0 || result.reported_model.is_some() {
             if should_update {
-                let _ = state.metadata().set_live_status(session_id, next_status);
-                emit_session_status(state, session_id, next_status, None, None, false).await;
+                if next_status == "idle" && (current == "running" || appended_assistant) {
+                    let active_rid = state.live_runner.active_response_id(session_id).await;
+                    let rid = last_asst_resp_id
+                        .as_deref()
+                        .or(active_rid.as_deref())
+                        .unwrap_or("agy_pty_turn");
+                    complete_turn_success(state, session_id, rid, false).await;
+                } else {
+                    let _ = state.metadata().set_live_status(session_id, next_status);
+                    emit_session_status(state, session_id, next_status, None, None, false).await;
+                }
                 result.latest_status = Some(next_status.to_string());
             } else {
                 state.broadcast_session_update(json!({
@@ -3549,6 +3425,199 @@ async fn sync_antigravity_transcript_from_line(
     result
 }
 
+/// Extract the latest loopback HTTPS connect-RPC port from an `agy-<session>.log` file.
+fn parse_agy_https_port(log_contents: &str) -> Option<u16> {
+    const MARKER: &str = "Language server listening on random port at ";
+    for line in log_contents.lines().rev() {
+        if let Some(after) = line.split(MARKER).nth(1)
+            && let Some(port_str) = after.split(" for HTTPS").next()
+            && let Ok(port) = port_str.trim().parse::<u16>()
+        {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Query agy's local connect-RPC `GetAllCascadeTrajectories` for the authoritative
+/// `(conversation_id, cascade_run_status)` of the active cascade.
+async fn fetch_agy_cascade_status(
+    client: &reqwest::Client,
+    https_port: u16,
+    csrf_token: &str,
+    ext_id: Option<&str>,
+) -> Option<(String, String)> {
+    let url = format!(
+        "https://127.0.0.1:{https_port}/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories"
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-codeium-csrf-token", csrf_token)
+        .body("{}")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: JsonValue = resp.json().await.ok()?;
+    let summaries = body.get("trajectorySummaries")?.as_object()?;
+    if let Some(id) = ext_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(entry) = summaries.get(id)
+        && let Some(status) = entry.get("status").and_then(JsonValue::as_str)
+    {
+        return Some((id.to_owned(), status.to_owned()));
+    }
+    // Fall back to the most recently modified root cascade summary.
+    let mut best: Option<(&str, String, String)> = None;
+    for (cid, entry) in summaries {
+        if entry.get("trajectoryType").and_then(JsonValue::as_str)
+            != Some("CORTEX_TRAJECTORY_TYPE_CASCADE")
+        {
+            continue;
+        }
+        let Some(status) = entry.get("status").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let mtime = entry
+            .get("lastModifiedTime")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if best
+            .as_ref()
+            .is_none_or(|(best_mtime, _, _)| mtime > *best_mtime)
+        {
+            best = Some((mtime, cid.clone(), status.to_owned()));
+        }
+    }
+    best.map(|(_, cid, status)| (cid, status))
+}
+
+/// Self-healing resume cursor for an existing Antigravity transcript: find the last
+/// `USER_INPUT` or `PLANNER_RESPONSE` line matching the last persisted DB message item
+/// and start syncing from `matched_line + 1` so any CLI turns missed across reconnects
+/// or server restarts are caught up without duplicating earlier history.
+fn compute_agy_resume_line_index(
+    transcript_raw: &str,
+    existing_items: &[rh_db::ConversationItem],
+) -> usize {
+    let last_msg = existing_items.iter().rev().find(|it| {
+        it.item_type == "message"
+            && matches!(
+                it.data.get("role").and_then(JsonValue::as_str),
+                Some("user" | "assistant")
+            )
+    });
+    let Some(last_msg) = last_msg else {
+        return 0;
+    };
+    let last_role = last_msg
+        .data
+        .get("role")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let last_prefix = norm_msg_prefix(&extract_text_from_message_data(&last_msg.data));
+    if last_prefix.is_empty() {
+        return transcript_raw.lines().count();
+    }
+    let lines: Vec<&str> = transcript_raw.lines().collect();
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let Ok(row) = serde_json::from_str::<JsonValue>(line) else {
+            continue;
+        };
+        let row_type = row.get("type").and_then(JsonValue::as_str).unwrap_or("");
+        let source = row.get("source").and_then(JsonValue::as_str).unwrap_or("");
+        if last_role == "user" && row_type == "USER_INPUT" && source == "USER_EXPLICIT" {
+            let text = extract_agy_user_request(
+                row.get("content").and_then(JsonValue::as_str).unwrap_or(""),
+            );
+            if norm_msg_prefix(&text) == last_prefix {
+                return idx + 1;
+            }
+        } else if last_role == "assistant" && row_type == "PLANNER_RESPONSE" && source == "MODEL" {
+            let status = row.get("status").and_then(JsonValue::as_str).unwrap_or("");
+            if !status.is_empty() && status != "DONE" {
+                continue;
+            }
+            let content = row
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !content.is_empty() && norm_msg_prefix(content) == last_prefix {
+                return idx + 1;
+            }
+        }
+    }
+    lines.len()
+}
+
+/// Self-healing resume cursor for an existing Codex rollout JSONL file.
+fn compute_codex_resume_line_index(
+    rollout_raw: &str,
+    existing_items: &[rh_db::ConversationItem],
+) -> usize {
+    let last_msg = existing_items.iter().rev().find(|it| {
+        it.item_type == "message"
+            && matches!(
+                it.data.get("role").and_then(JsonValue::as_str),
+                Some("user" | "assistant")
+            )
+    });
+    let Some(last_msg) = last_msg else {
+        return 0;
+    };
+    let last_role = last_msg
+        .data
+        .get("role")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let last_prefix = norm_msg_prefix(&extract_text_from_message_data(&last_msg.data));
+    if last_prefix.is_empty() {
+        return rollout_raw.lines().count();
+    }
+    let lines: Vec<&str> = rollout_raw.lines().collect();
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let Ok(row) = serde_json::from_str::<JsonValue>(line) else {
+            continue;
+        };
+        if row["type"].as_str() != Some("event_msg") {
+            continue;
+        }
+        let payload = &row["payload"];
+        match payload["type"].as_str() {
+            Some("item_completed")
+                if last_role == "user"
+                    && payload["item"]["type"].as_str() == Some("UserMessage") =>
+            {
+                let text = extract_codex_content_text(payload["item"].get("content"));
+                if norm_msg_prefix(&text) == last_prefix {
+                    return idx + 1;
+                }
+            }
+            Some("item_completed")
+                if last_role == "assistant"
+                    && payload["item"]["type"].as_str() == Some("AgentMessage") =>
+            {
+                let text = extract_codex_content_text(payload["item"].get("content"));
+                if norm_msg_prefix(&text) == last_prefix {
+                    return idx + 1;
+                }
+            }
+            Some("task_complete") if last_role == "assistant" => {
+                if let Some(msg) = payload["last_agent_message"].as_str()
+                    && norm_msg_prefix(msg) == last_prefix
+                {
+                    return idx + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    lines.len()
+}
+
 fn deterministic_codex_turn_uuid(ext_id: &str, turn_key: &str, suffix: &str) -> String {
     let key = format!("codex_pty:{ext_id}:{turn_key}:{suffix}");
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
@@ -3556,32 +3625,47 @@ fn deterministic_codex_turn_uuid(ext_id: &str, turn_key: &str, suffix: &str) -> 
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_antigravity_transcript_sync(
     state: Arc<AppState>,
     session_id: String,
     bridge_dir: PathBuf,
     external_session_id: Option<String>,
+    csrf_token: Option<String>,
+    log_file: Option<PathBuf>,
     terminal_key: TerminalKey,
     expected_instance_id: uuid::Uuid,
 ) {
     tokio::spawn(async move {
-        let db_has_items = state
+        let existing_items = state
             .conversations()
-            .list_items(&session_id, 1, None, None, SortOrder::Asc, None)
-            .map(|p| !p.data.is_empty())
-            .unwrap_or(false);
-        let mut min_line_index = if db_has_items {
+            .list_items(&session_id, 1000, None, None, SortOrder::Asc, None)
+            .map(|p| p.data)
+            .unwrap_or_default();
+        let min_line_index = if !existing_items.is_empty() {
             resolve_agy_transcript_path(&bridge_dir, external_session_id.as_deref())
                 .and_then(|(_, path)| fs::read_to_string(path).ok())
-                .map(|raw| raw.lines().count())
+                .map(|raw| compute_agy_resume_line_index(&raw, &existing_items))
                 .unwrap_or(0)
         } else {
             0
         };
+        let rpc_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .timeout(Duration::from_millis(1200))
+            .build()
+            .ok();
+        let mut cached_https_port: Option<u16> = None;
+        let mut tracked_ext_id = external_session_id.filter(|s| !s.trim().is_empty());
+        let mut suppressed_step_ids: HashSet<String> = HashSet::new();
         let mut last_path: Option<PathBuf> = None;
         let mut last_len: Option<u64> = None;
+        let mut consecutive_idle_polls: u32 = 0;
+        let mut saw_assistant_since_inject = false;
+
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
             let Some(term) = state.terminals.get(&terminal_key) else {
                 break;
             };
@@ -3589,39 +3673,97 @@ fn spawn_antigravity_transcript_sync(
                 break;
             }
             let alive = term.is_alive();
-            if state.live_runner.is_running(&session_id).await {
-                if !alive {
-                    break;
-                }
-                continue;
-            }
-            if let Some((ext_id, path)) =
-                resolve_agy_transcript_path(&bridge_dir, external_session_id.as_deref())
+
+            // Discover agy's loopback connect-RPC HTTPS port from its startup log and query
+            // authoritative cascade run status (matching upstream reader.py).
+            let mut cascade_status: Option<String> = None;
+            if alive
+                && let (Some(client), Some(token), Some(log_path)) = (
+                    rpc_client.as_ref(),
+                    csrf_token.as_deref(),
+                    log_file.as_deref(),
+                )
             {
-                if let Some(wm) = state
-                    .live_runner
-                    .transcript_watermark(&session_id, &path)
-                    .await
+                if cached_https_port.is_none()
+                    && let Ok(log_raw) = tokio::fs::read_to_string(log_path).await
                 {
-                    min_line_index = min_line_index.max(wm);
+                    cached_https_port = parse_agy_https_port(&log_raw);
+                }
+                if let Some(port) = cached_https_port
+                    && let Some((cid, status)) =
+                        fetch_agy_cascade_status(client, port, token, tracked_ext_id.as_deref())
+                            .await
+                {
+                    if tracked_ext_id.as_deref() != Some(cid.as_str()) {
+                        tracked_ext_id = Some(cid.clone());
+                        let _ = state.metadata().set_external_session_id(&session_id, &cid);
+                    }
+                    cascade_status = Some(status);
+                }
+            }
+
+            if let Some((ext_id, path)) =
+                resolve_agy_transcript_path(&bridge_dir, tracked_ext_id.as_deref())
+            {
+                if tracked_ext_id.as_deref() != Some(ext_id.as_str()) {
+                    tracked_ext_id = Some(ext_id.clone());
                 }
                 let cur_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let changed =
                     last_path.as_ref() != Some(&path) || last_len != Some(cur_len) || !alive;
                 if changed {
-                    let _ = sync_antigravity_transcript_from_line(
+                    let sync_res = sync_antigravity_transcript_slice(
                         &state,
                         &session_id,
                         &ext_id,
                         &path,
                         alive,
                         min_line_index,
+                        &mut suppressed_step_ids,
+                        cascade_status.as_deref(),
                     )
                     .await;
+                    if sync_res.appended_items > 0 {
+                        saw_assistant_since_inject = true;
+                        consecutive_idle_polls = 0;
+                    }
                     last_path = Some(path);
                     last_len = Some(cur_len);
                 }
             }
+
+            // Reconcile authoritative RPC status even when no new JSONL bytes arrived on this tick
+            // (e.g. a turn finished tools and transitioned CASCADE_RUN_STATUS_RUNNING -> IDLE).
+            if let Some(ref cstatus) = cascade_status {
+                if cstatus == "CASCADE_RUN_STATUS_RUNNING" {
+                    consecutive_idle_polls = 0;
+                    if let Ok(Some(conv)) = state.conversations().get_conversation(&session_id)
+                        && conv.live_status.as_deref() != Some("running")
+                    {
+                        let _ = state.metadata().set_live_status(&session_id, "running");
+                        emit_session_status(&state, &session_id, "running", None, None, false)
+                            .await;
+                    }
+                } else if cstatus == "CASCADE_RUN_STATUS_IDLE" {
+                    let recently_injected = state
+                        .live_runner
+                        .last_inject_elapsed(&session_id)
+                        .await
+                        .is_some_and(|el| el < Duration::from_secs(4));
+                    if !recently_injected || saw_assistant_since_inject {
+                        consecutive_idle_polls = consecutive_idle_polls.saturating_add(1);
+                    }
+                    if consecutive_idle_polls >= 2
+                        && let Ok(Some(conv)) = state.conversations().get_conversation(&session_id)
+                        && conv.live_status.as_deref() == Some("running")
+                    {
+                        saw_assistant_since_inject = false;
+                        let rid = generate_uuid_hex();
+                        complete_turn_success(&state, &session_id, &rid, false).await;
+                    }
+                }
+            }
+
             if !alive {
                 break;
             }
@@ -3643,6 +3785,11 @@ fn spawn_codex_transcript_sync(
         };
         let pre_existing: std::collections::HashSet<PathBuf> =
             list_codex_rollout_files(&codex_home).into_iter().collect();
+        let existing_items = state
+            .conversations()
+            .list_items(&session_id, 1000, None, None, SortOrder::Asc, None)
+            .map(|p| p.data)
+            .unwrap_or_default();
         let mut tracked_ext = external_session_id.filter(|s| !s.trim().is_empty());
         let mut tracked_path = tracked_ext
             .as_deref()
@@ -3650,15 +3797,19 @@ fn spawn_codex_transcript_sync(
         let mut synced_lines = tracked_path
             .as_deref()
             .and_then(|p| fs::read_to_string(p).ok())
-            .map(|raw| raw.lines().count())
+            .map(|raw| {
+                if existing_items.is_empty() {
+                    0
+                } else {
+                    compute_codex_resume_line_index(&raw, &existing_items)
+                }
+            })
             .unwrap_or(0);
-        let mut last_len: Option<u64> = tracked_path
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len());
+        let mut last_len: Option<u64> = None;
+        let mut last_agent_msg_by_turn: HashMap<String, String> = HashMap::new();
 
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
             let Some(term) = state.terminals.get(&terminal_key) else {
                 break;
             };
@@ -3666,27 +3817,6 @@ fn spawn_codex_transcript_sync(
                 break;
             }
             let alive = term.is_alive();
-            if state.live_runner.is_running(&session_id).await {
-                // While run_shared_codex_turn owns this turn, keep synced_lines current
-                // so background sync won't duplicate messages once the turn completes.
-                if tracked_path.is_none()
-                    && let Ok(Some(conv)) = state.conversations().get_conversation(&session_id)
-                    && let Some(ext) = conv.external_session_id.filter(|s| !s.trim().is_empty())
-                {
-                    tracked_path = find_codex_rollout_by_id(&codex_home, &ext);
-                    tracked_ext = Some(ext);
-                }
-                if let Some(ref p) = tracked_path
-                    && let Ok(raw) = fs::read_to_string(p)
-                {
-                    synced_lines = raw.lines().count();
-                    last_len = fs::metadata(p).ok().map(|m| m.len());
-                }
-                if !alive {
-                    break;
-                }
-                continue;
-            }
             if tracked_path.is_none() {
                 if let Ok(Some(conv)) = state.conversations().get_conversation(&session_id)
                     && let Some(ext) = conv.external_session_id.filter(|s| !s.trim().is_empty())
@@ -3703,13 +3833,6 @@ fn spawn_codex_transcript_sync(
                 }
             }
             if let (Some(ext_id), Some(path)) = (tracked_ext.as_deref(), tracked_path.as_deref()) {
-                if let Some(wm) = state
-                    .live_runner
-                    .transcript_watermark(&session_id, path)
-                    .await
-                {
-                    synced_lines = synced_lines.max(wm);
-                }
                 let cur_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                 if last_len != Some(cur_len) || !alive {
                     if let Ok(raw) = tokio::fs::read_to_string(path).await {
@@ -3768,34 +3891,42 @@ fn spawn_codex_transcript_sync(
                                     let text =
                                         extract_codex_content_text(payload["item"].get("content"));
                                     if !text.is_empty() {
-                                        let sid = deterministic_codex_turn_uuid(
-                                            ext_id,
-                                            &format!("{turn_key}:{idx}"),
-                                            "user",
-                                        );
-                                        let resp_id = deterministic_codex_turn_uuid(
-                                            ext_id,
-                                            &format!("{turn_key}:{idx}"),
-                                            "resp_user",
-                                        );
-                                        append_and_broadcast_item(
-                                            &state,
-                                            &session_id,
-                                            NewConversationItem {
-                                                item_type: "message".to_string(),
-                                                status: Some("completed".to_string()),
-                                                response_id: resp_id,
-                                                data: json!({
-                                                    "type": "message",
-                                                    "role": "user",
-                                                    "content": [{ "type": "input_text", "text": text }],
-                                                }),
-                                                created_by: Some("local".to_string()),
-                                                stable_id: Some(sid),
-                                                replaces_pending_id: None,
-                                            },
-                                        )
-                                        .await;
+                                        // If this UserMessage is the rollout echo of a Chat-injected
+                                        // prompt, Chat already persisted & emitted it.
+                                        if !state
+                                            .live_runner
+                                            .consume_injected_prompt(&session_id, &text)
+                                            .await
+                                        {
+                                            let sid = deterministic_codex_turn_uuid(
+                                                ext_id,
+                                                &format!("{turn_key}:{idx}"),
+                                                "user",
+                                            );
+                                            let resp_id = deterministic_codex_turn_uuid(
+                                                ext_id,
+                                                &format!("{turn_key}:{idx}"),
+                                                "resp_user",
+                                            );
+                                            append_and_broadcast_item(
+                                                &state,
+                                                &session_id,
+                                                NewConversationItem {
+                                                    item_type: "message".to_string(),
+                                                    status: Some("completed".to_string()),
+                                                    response_id: resp_id,
+                                                    data: json!({
+                                                        "type": "message",
+                                                        "role": "user",
+                                                        "content": [{ "type": "input_text", "text": text }],
+                                                    }),
+                                                    created_by: Some("local".to_string()),
+                                                    stable_id: Some(sid),
+                                                    replaces_pending_id: None,
+                                                },
+                                            )
+                                            .await;
+                                        }
                                         if alive {
                                             let turn_resp_id = deterministic_codex_turn_uuid(
                                                 ext_id, &turn_key, "resp",
@@ -3815,37 +3946,36 @@ fn spawn_codex_transcript_sync(
                                         }
                                     }
                                 }
-                                Some("task_complete") => {
-                                    let resp_id =
-                                        deterministic_codex_turn_uuid(ext_id, &turn_key, "resp");
-                                    if let Some(err_msg) = payload["error"]["message"]
-                                        .as_str()
-                                        .or_else(|| payload["error"].as_str())
-                                        .filter(|s| !s.trim().is_empty())
-                                    {
-                                        persist_turn_error(&state, &session_id, &resp_id, err_msg)
-                                            .await;
-                                    } else if let Some(msg) = payload["last_agent_message"]
-                                        .as_str()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        let sid = deterministic_codex_turn_uuid(
-                                            ext_id,
-                                            &format!("{turn_key}:{idx}"),
-                                            "asst",
+                                Some("item_completed")
+                                    if payload["item"]["type"].as_str() == Some("AgentMessage") =>
+                                {
+                                    let text =
+                                        extract_codex_content_text(payload["item"].get("content"));
+                                    if !text.is_empty() {
+                                        let resp_id = deterministic_codex_turn_uuid(
+                                            ext_id, &turn_key, "resp",
                                         );
+                                        let item_key = payload["item"]["id"]
+                                            .as_str()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| format!("{turn_key}:{idx}"));
+                                        let sid = deterministic_codex_turn_uuid(
+                                            ext_id, &item_key, "asst",
+                                        );
+                                        last_agent_msg_by_turn
+                                            .insert(turn_key.clone(), norm_msg_prefix(&text));
                                         append_and_broadcast_item(
                                             &state,
                                             &session_id,
                                             NewConversationItem {
                                                 item_type: "message".to_string(),
                                                 status: Some("completed".to_string()),
-                                                response_id: resp_id.clone(),
+                                                response_id: resp_id,
                                                 data: json!({
                                                     "type": "message",
                                                     "role": "assistant",
-                                                    "content": [{ "type": "output_text", "text": msg }],
+                                                    "content": [{ "type": "output_text", "text": text }],
                                                 }),
                                                 created_by: Some("runner".to_string()),
                                                 stable_id: Some(sid),
@@ -3853,35 +3983,61 @@ fn spawn_codex_transcript_sync(
                                             },
                                         )
                                         .await;
-                                        complete_turn_success(&state, &session_id, &resp_id, false)
+                                    }
+                                }
+                                Some("task_complete") => {
+                                    let resp_id =
+                                        deterministic_codex_turn_uuid(ext_id, &turn_key, "resp");
+                                    let already_emitted = last_agent_msg_by_turn.remove(&turn_key);
+                                    if let Some(err_msg) = payload["error"]["message"]
+                                        .as_str()
+                                        .or_else(|| payload["error"].as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        persist_turn_error(&state, &session_id, &resp_id, err_msg)
                                             .await;
                                     } else {
-                                        let _ =
-                                            state.metadata().set_live_status(&session_id, "idle");
-                                        emit_session_status(
-                                            &state,
-                                            &session_id,
-                                            "idle",
-                                            Some(&resp_id),
-                                            None,
-                                            false,
-                                        )
-                                        .await;
+                                        if let Some(msg) = payload["last_agent_message"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            && already_emitted.as_deref()
+                                                != Some(norm_msg_prefix(msg).as_str())
+                                        {
+                                            let sid = deterministic_codex_turn_uuid(
+                                                ext_id,
+                                                &format!("{turn_key}:{idx}"),
+                                                "asst",
+                                            );
+                                            append_and_broadcast_item(
+                                                &state,
+                                                &session_id,
+                                                NewConversationItem {
+                                                    item_type: "message".to_string(),
+                                                    status: Some("completed".to_string()),
+                                                    response_id: resp_id.clone(),
+                                                    data: json!({
+                                                        "type": "message",
+                                                        "role": "assistant",
+                                                        "content": [{ "type": "output_text", "text": msg }],
+                                                    }),
+                                                    created_by: Some("runner".to_string()),
+                                                    stable_id: Some(sid),
+                                                    replaces_pending_id: None,
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                        complete_turn_success(&state, &session_id, &resp_id, false)
+                                            .await;
                                     }
                                 }
                                 Some("turn_aborted") => {
+                                    last_agent_msg_by_turn.remove(&turn_key);
                                     let resp_id =
                                         deterministic_codex_turn_uuid(ext_id, &turn_key, "resp");
-                                    let _ = state.metadata().set_live_status(&session_id, "idle");
-                                    emit_session_status(
-                                        &state,
-                                        &session_id,
-                                        "idle",
-                                        Some(&resp_id),
-                                        None,
-                                        false,
-                                    )
-                                    .await;
+                                    complete_turn_success(&state, &session_id, &resp_id, false)
+                                        .await;
                                 }
                                 _ => {}
                             }
@@ -4087,23 +4243,185 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_antigravity_reply_matches_only_the_current_multiline_input() {
-        let transcript = [
-            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"same prompt\nsecond line"}"#,
-            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"old reply"}"#,
-            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"another prompt"}"#,
-            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"earlier CLI reply"}"#,
-            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>same prompt\nsecond line</USER_REQUEST>"}"#,
-            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"ACTIVE","content":"partial"}"#,
-            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"fixture-model","content":"current reply"}"#,
-            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"next CLI prompt"}"#,
-            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"later CLI reply"}"#,
+    fn parse_agy_https_port_uses_latest_https_listener() {
+        let log = [
+            "I1207 20:00:01.000 1 server.go:1419] Language server listening on random port at 31111 for HTTPS (gRPC)",
+            "I1207 20:00:01.005 1 server.go:1427] Language server listening on random port at 32222 for HTTP",
+            "I1207 20:39:06.885 66 server.go:1419] Language server listening on random port at 44139 for HTTPS (gRPC)",
+            "I1207 20:39:06.885 66 server.go:1427] Language server listening on random port at 34065 for HTTP",
+        ]
+        .join("\n");
+        assert_eq!(parse_agy_https_port(&log), Some(44139));
+        assert_eq!(parse_agy_https_port("no ports here"), None);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_agy_sync_mirrors_cli_nudge_and_intermediate_replies_without_duplicating_chat_prompt()
+     {
+        use rh_db::CreateConversationParams;
+
+        let dir = env::temp_dir().join(format!("rh-agy-simul-{}", generate_uuid_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            database_uri: Some(format!("sqlite:///{}/chat.db", dir.display())),
+            artifact_dir: Some(dir.join("artifacts")),
+            config_home: Some(dir.join("config")),
+            data_dir: Some(dir.join("data")),
+            web_ui_dir: None,
+            base_path: String::new(),
+            auth_mode: "none".to_string(),
+            scheduler_enabled: false,
+            hide_cost: false,
+        };
+        let state = Arc::new(AppState::from_config(cfg).unwrap());
+        let conv = state
+            .conversations()
+            .create_conversation(CreateConversationParams {
+                title: Some("Simultaneous Sync".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Chat persists user prompt #1 and injects it into PTY.
+        state
+            .conversations()
+            .append_items(
+                &conv.id,
+                &[NewConversationItem {
+                    item_type: "message".to_string(),
+                    status: Some("completed".to_string()),
+                    response_id: generate_uuid_hex(),
+                    data: json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": "update notion with codex child" }],
+                    }),
+                    created_by: Some("local".to_string()),
+                    stable_id: None,
+                    replaces_pending_id: None,
+                }],
+            )
+            .unwrap();
+        state
+            .live_runner
+            .record_injected_prompt(&conv.id, "update notion with codex child")
+            .await;
+        let _ = state.metadata().set_live_status(&conv.id, "running");
+
+        let transcript_path = dir.join("transcript_full.jsonl");
+        let lines_tick1 = [
+            json!({
+                "step_index": 10, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": "2026-12-08T14:40:00Z",
+                "content": "<USER_REQUEST>\nupdate notion with codex child\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 11, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": "2026-12-08T14:40:17Z",
+                "content": "<USER_REQUEST>\nuse codex gpt luna high\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 12, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": "2026-12-08T14:41:00Z",
+                "model": "gemini-4-hydrogen-high",
+                "content": "Dispatched Codex child worker."
+            }),
         ];
-        let prompt = "same prompt\nsecond line";
-        assert!(matching_antigravity_reply(&transcript[..6].join("\n"), 2, prompt).is_none());
-        let reply = matching_antigravity_reply(&transcript.join("\n"), 2, prompt).unwrap();
-        assert_eq!(reply.text, "current reply");
-        assert_eq!(reply.model.as_deref(), Some("fixture-model"));
+        let body1 = lines_tick1
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&transcript_path, format!("{body1}\n")).unwrap();
+
+        let mut suppressed = HashSet::new();
+        // Tick 1 while RPC still reports CASCADE_RUN_STATUS_RUNNING:
+        // must mirror CLI nudge + intermediate reply IMMEDIATELY while staying running,
+        // and must NOT duplicate the Chat-injected prompt.
+        let r1 = sync_antigravity_transcript_slice(
+            &state,
+            &conv.id,
+            "ext-simul-1",
+            &transcript_path,
+            true,
+            0,
+            &mut suppressed,
+            Some("CASCADE_RUN_STATUS_RUNNING"),
+        )
+        .await;
+        assert_eq!(r1.appended_items, 2);
+        let c1 = state
+            .conversations()
+            .get_conversation(&conv.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.live_status.as_deref(), Some("running"));
+
+        // Tick 2: final reply lands + RPC reports CASCADE_RUN_STATUS_IDLE ->
+        // must mirror final reply, still NOT duplicate Chat prompt, and transition to idle.
+        let mut lines_tick2 = lines_tick1.to_vec();
+        lines_tick2.push(json!({
+            "step_index": 13, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-08T14:47:27Z",
+            "model": "gemini-4-hydrogen-high",
+            "content": "Notion was updated cleanly."
+        }));
+        let body2 = lines_tick2
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&transcript_path, format!("{body2}\n")).unwrap();
+
+        let r2 = sync_antigravity_transcript_slice(
+            &state,
+            &conv.id,
+            "ext-simul-1",
+            &transcript_path,
+            true,
+            0,
+            &mut suppressed,
+            Some("CASCADE_RUN_STATUS_IDLE"),
+        )
+        .await;
+        assert_eq!(r2.appended_items, 1);
+        let c2 = state
+            .conversations()
+            .get_conversation(&conv.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2.live_status.as_deref(), Some("idle"));
+
+        let items = state
+            .conversations()
+            .list_items(&conv.id, 20, None, None, SortOrder::Asc, None)
+            .unwrap()
+            .data;
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            extract_text_from_message_data(&items[0].data),
+            "update notion with codex child"
+        );
+        assert_eq!(
+            extract_text_from_message_data(&items[1].data),
+            "use codex gpt luna high"
+        );
+        assert_eq!(
+            extract_text_from_message_data(&items[2].data),
+            "Dispatched Codex child worker."
+        );
+        assert_eq!(
+            extract_text_from_message_data(&items[3].data),
+            "Notion was updated cleanly."
+        );
+
+        // Verify self-healing resume cursor skips already-persisted lines and catches up newer ones.
+        let resume_idx = compute_agy_resume_line_index(&body2, &items[..1]);
+        assert_eq!(resume_idx, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4532,5 +4850,65 @@ echo '{"method":"turn/completed","params":{}}'
         assert_eq!(second_frame.payload["item"]["content"][0]["text"], "Done.");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_resume_cursors_catch_up_missed_turns_without_duplicating_history() {
+        let make_item = |role: &str, text: &str| rh_db::ConversationItem {
+            id: generate_uuid_hex(),
+            conversation_id: "c1".to_string(),
+            position: 1,
+            item_type: "message".to_string(),
+            status: "completed".to_string(),
+            response_id: generate_uuid_hex(),
+            data: json!({
+                "type": "message",
+                "role": role,
+                "content": [{
+                    "type": if role == "user" { "input_text" } else { "output_text" },
+                    "text": text,
+                }],
+            }),
+            created_at: 0,
+            created_by: Some("local".to_string()),
+            deduplicated: false,
+        };
+
+        let agy_lines = [
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\ninitial prompt\n</USER_REQUEST>"}),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "initial reply"}),
+            json!({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\ncli nudge while disconnected\n</USER_REQUEST>"}),
+            json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "missed final answer"}),
+        ];
+        let agy_raw = agy_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let agy_existing = vec![
+            make_item("user", "initial prompt"),
+            make_item("assistant", "initial reply"),
+        ];
+        assert_eq!(compute_agy_resume_line_index(&agy_raw, &agy_existing), 2);
+
+        let codex_lines = [
+            json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "hello codex"}]}}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "codex reply 1"}}),
+            json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "missed codex cli turn"}]}}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "missed codex reply"}}),
+        ];
+        let codex_raw = codex_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let codex_existing = vec![
+            make_item("user", "hello codex"),
+            make_item("assistant", "codex reply 1"),
+        ];
+        assert_eq!(
+            compute_codex_resume_line_index(&codex_raw, &codex_existing),
+            2
+        );
     }
 }

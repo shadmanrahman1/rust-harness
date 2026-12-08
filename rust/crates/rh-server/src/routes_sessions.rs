@@ -1909,6 +1909,7 @@ async fn ingest_single_event(
         "interrupt" => {
             let keep_stream = crate::live_runner::has_shared_native_terminal(state, conv);
             let _ = state.live_runner.cancel(&conv.id).await;
+            let _ = crate::live_runner::interrupt_shared_native_terminal(state, conv);
             let _ = state
                 .supervisor
                 .interrupt_turn(&conv.id, Some("user_interrupt"))
