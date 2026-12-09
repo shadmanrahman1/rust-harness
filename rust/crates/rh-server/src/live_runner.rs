@@ -167,6 +167,16 @@ struct ActiveTurnHandle {
     response_id: Arc<StdMutex<Option<String>>>,
 }
 
+/// Cached local connect-RPC connection info for a running `agy` PTY process.
+#[derive(Clone, Debug)]
+struct AgyRpcEndpoint {
+    instance_id: uuid::Uuid,
+    csrf_token: String,
+    log_file: PathBuf,
+    bridge_dir: PathBuf,
+    cached_https_port: Option<u16>,
+}
+
 /// Coordinates live harness subprocess/ACP execution for all sessions.
 #[derive(Default)]
 pub struct LiveRunnerManager {
@@ -179,6 +189,8 @@ pub struct LiveRunnerManager {
     /// Last timestamp a Chat prompt was injected into a shared native PTY (guards against
     /// premature RPC-IDLE closure before the CLI transitions to RUNNING).
     last_inject_at: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Live Antigravity connect-RPC endpoints keyed by normalized session ID.
+    agy_rpc: Mutex<HashMap<String, AgyRpcEndpoint>>,
 }
 
 impl LiveRunnerManager {
@@ -267,6 +279,25 @@ impl LiveRunnerManager {
             .await
             .get(&key)
             .map(tokio::time::Instant::elapsed)
+    }
+
+    async fn register_agy_rpc(&self, session_id: &str, endpoint: AgyRpcEndpoint) {
+        let key = rh_db::normalize_uuid(session_id);
+        self.agy_rpc.lock().await.insert(key, endpoint);
+    }
+
+    async fn get_agy_rpc(&self, session_id: &str) -> Option<AgyRpcEndpoint> {
+        let key = rh_db::normalize_uuid(session_id);
+        self.agy_rpc.lock().await.get(&key).cloned()
+    }
+
+    async fn set_agy_rpc_port(&self, session_id: &str, instance_id: uuid::Uuid, port: Option<u16>) {
+        let key = rh_db::normalize_uuid(session_id);
+        if let Some(ep) = self.agy_rpc.lock().await.get_mut(&key)
+            && ep.instance_id == instance_id
+        {
+            ep.cached_https_port = port;
+        }
     }
 
     /// Cancel an active turn (if any) and terminate its OS process tree.
@@ -958,6 +989,14 @@ async fn open_native_terminal_with_prompt(
         .argv
         .iter()
         .find_map(|arg| arg.strip_prefix("--log-file=").map(PathBuf::from));
+    // Remove any stale startup log from a previous `agy` process before launching so the
+    // background RPC sync never reads and caches an old dead HTTPS port during the ~600ms
+    // window before `agy` truncates/recreates its log file.
+    if kind == NativeCliKind::Antigravity
+        && let Some(ref log_path) = agy_log_file
+    {
+        let _ = fs::remove_file(log_path);
+    }
     ensure_local_bin_in_path(&mut command.env);
     let config = PtySessionConfig {
         program: command.executable,
@@ -983,6 +1022,21 @@ async fn open_native_terminal_with_prompt(
     if kind == NativeCliKind::Antigravity
         && let Some(bridge_dir) = bridge_dir_for_sync.clone()
     {
+        if let (Some(token), Some(log_path)) = (agy_csrf_token.clone(), agy_log_file.clone()) {
+            state
+                .live_runner
+                .register_agy_rpc(
+                    &conv.id,
+                    AgyRpcEndpoint {
+                        instance_id: started.id,
+                        csrf_token: token,
+                        log_file: log_path,
+                        bridge_dir: bridge_dir.clone(),
+                        cached_https_port: None,
+                    },
+                )
+                .await;
+        }
         spawn_antigravity_transcript_sync(
             Arc::clone(state),
             conv.id.clone(),
@@ -1634,10 +1688,11 @@ pub(crate) fn has_shared_native_terminal(state: &AppState, conv: &rh_db::Convers
                 .is_some_and(|terminal| terminal.is_alive()))
 }
 
-/// Send an interrupt (`Esc`) to an active shared native CLI terminal (Antigravity or Codex)
-/// so clicking Stop in Chat cancels BOTH Chat-initiated and Terminal-initiated turns.
+/// Send an interrupt (`Esc` + Antigravity `CancelCascadeSteps` RPC) to an active shared native
+/// CLI terminal (Antigravity or Codex) so clicking Stop in Chat cancels BOTH Chat-initiated
+/// and Terminal-initiated turns reliably.
 pub(crate) fn interrupt_shared_native_terminal(
-    state: &AppState,
+    state: &Arc<AppState>,
     conv: &rh_db::Conversation,
 ) -> bool {
     if uses_shared_antigravity_terminal(state, conv)
@@ -1646,7 +1701,28 @@ pub(crate) fn interrupt_shared_native_terminal(
             .get(&TerminalKey::new(&conv.id, "antigravity", "main"))
             .filter(|t| t.is_alive())
     {
-        return term.write_input(b"\x1b").is_ok();
+        let pty_ok = term.write_input(b"\x1b").is_ok();
+        let state_bg = Arc::clone(state);
+        let sid = conv.id.clone();
+        let ext_id = state
+            .metadata()
+            .get(&conv.id)
+            .ok()
+            .flatten()
+            .and_then(|m| m.external_session_id)
+            .filter(|s| !s.trim().is_empty());
+        if let Some(cascade_id) = ext_id {
+            tokio::spawn(async move {
+                if let Some(ep) = state_bg.live_runner.get_agy_rpc(&sid).await
+                    && let Some(port) = resolve_agy_endpoint_port(&state_bg, &sid, &ep).await
+                    && let Some(client) = build_agy_rpc_client(Duration::from_secs(5))
+                {
+                    let _ =
+                        cancel_agy_cascade_steps(&client, port, &ep.csrf_token, &cascade_id).await;
+                }
+            });
+        }
+        return pty_ok;
     }
     if uses_shared_codex_terminal(state, conv)
         && let Some(term) = state
@@ -1657,6 +1733,52 @@ pub(crate) fn interrupt_shared_native_terminal(
         return term.write_input(b"\x1b").is_ok();
     }
     false
+}
+
+/// Write a bracketed-paste prompt into a live PTY in bounded chunks so large multiline
+/// prompts (10KB+) never overflow the kernel PTY line buffer or block a Tokio worker thread,
+/// followed by a proportional settle delay and `\r`.
+async fn write_chunked_bracketed_paste(
+    terminal: &Arc<rh_pty::TerminalSession>,
+    prompt: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> ServerResult<bool> {
+    const CHUNK_BYTES: usize = 1024;
+    let payload = format!("\x1b[200~{prompt}\x1b[201~").into_bytes();
+    let total_len = payload.len();
+    for chunk in payload.chunks(CHUNK_BYTES) {
+        if *cancel_rx.borrow() {
+            let _ = terminal.write_input(b"\x1b");
+            return Ok(true);
+        }
+        let term = Arc::clone(terminal);
+        let bytes = chunk.to_vec();
+        tokio::task::spawn_blocking(move || term.write_input(&bytes))
+            .await
+            .map_err(|e| ServerError::conflict(format!("PTY write task failed: {e}")))??;
+        if total_len > CHUNK_BYTES {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    let _ = terminal.write_input(b"\x1b");
+                    return Ok(true);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    }
+    let settle_ms = (150u64 + ((total_len as u64) / 2048) * 40).min(800);
+    tokio::select! {
+        _ = cancel_rx.changed() => {
+            let _ = terminal.write_input(b"\x1b");
+            return Ok(true);
+        }
+        _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
+    }
+    let term = Arc::clone(terminal);
+    tokio::task::spawn_blocking(move || term.write_input(b"\r"))
+        .await
+        .map_err(|e| ServerError::conflict(format!("PTY submit task failed: {e}")))??;
+    Ok(false)
 }
 
 fn append_terminal_output(recent: &mut Vec<u8>, bytes: &[u8]) {
@@ -1675,12 +1797,18 @@ fn antigravity_footer(recent: &[u8]) -> Option<bool> {
     }
 }
 
-/// Deliver a Chat prompt into the live Antigravity PTY and return immediately.
+/// Deliver a Chat prompt to the live Antigravity session and return immediately.
 ///
-/// Matches upstream Omnigent's single-reader architecture: the continuous background mirror
-/// (`spawn_antigravity_transcript_sync`) owns ALL transcript mirroring (intermediate updates,
-/// CLI-typed follow-ups, final replies, and authoritative `GetAllCascadeTrajectories` status)
-/// so Chat and CLI stay 100% simultaneous without ever deadlocking.
+/// Matches upstream `omnigent-ai/omnigent`'s architecture (`antigravity_native/rpc.py`):
+/// - For any session with an active `external_session_id` (all resumed sessions and Turn 2+),
+///   deliver directly via `agy`'s loopback HTTPS connect-RPC (`SendUserCascadeMessage`).
+///   This guarantees HTTP 200 delivery confirmation for arbitrarily large multiline prompts
+///   (10KB+/hundreds of lines), never races TUI redraws or modals, AND renders live inside
+///   the running `agy` TUI.
+/// - For brand-new Turn 1 sessions (where `agy` TUI has not minted a conversation ID yet) or
+///   as a fallback if connect-RPC is unavailable, deliver via chunked bracketed PTY paste.
+/// - The single continuous background mirror (`spawn_antigravity_transcript_sync`) owns ALL
+///   transcript mirroring and authoritative `GetAllCascadeTrajectories` status reconciliation.
 async fn run_shared_antigravity_turn(
     state: &Arc<AppState>,
     conv: &rh_db::Conversation,
@@ -1697,7 +1825,7 @@ async fn run_shared_antigravity_turn(
         ));
     }
     let opened = open_native_terminal(state, conv, true).await?;
-    let _bridge_dir = opened
+    let bridge_dir = opened
         .bridge_dir
         .ok_or_else(|| ServerError::conflict("the Antigravity transcript bridge is unavailable"))?;
     let terminal = opened.terminal;
@@ -1724,24 +1852,112 @@ async fn run_shared_antigravity_turn(
         return Ok(true);
     }
 
-    // Record the injected prompt BEFORE pasting so the live mirror recognizes the transcript
+    // Record the injected prompt BEFORE delivery so the live mirror recognizes the transcript
     // echo of this Chat message and avoids emitting a duplicate user bubble.
     state
         .live_runner
         .record_injected_prompt(&conv.id, &prompt)
         .await;
 
-    // Bracketed paste keeps a multiline Chat prompt as one composer entry.
-    terminal.write_input(format!("\x1b[200~{prompt}\x1b[201~").as_bytes())?;
-    tokio::select! {
-        _ = cancel_rx.changed() => {
-            let _ = terminal.write_input(b"\x1b");
-            return Ok(true);
+    // Preferred path (upstream `SendUserCascadeMessage` connect-RPC) whenever the live `agy`
+    // process already owns a conversation/cascade ID.
+    let existing_ext_id = state
+        .metadata()
+        .get(&conv.id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.external_session_id)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| resolve_agy_transcript_path(&bridge_dir, None).map(|(ext_id, _)| ext_id));
+    if let Some(cascade_id) = existing_ext_id
+        && let Some(ep) = state.live_runner.get_agy_rpc(&conv.id).await
+        && ep.instance_id == terminal.id
+        && let Some(client) = build_agy_rpc_client(Duration::from_secs(15))
+    {
+        let requested_model = req
+            .model_pin
+            .as_ref()
+            .map(|p| p.requested_model.as_str())
+            .or(conv.model_override.as_deref());
+        // Wait briefly for `agy` to write its HTTPS port on cold launch (~0ms if already running).
+        let mut port = resolve_agy_endpoint_port(state, &conv.id, &ep).await;
+        if port.is_none() {
+            for _ in 0..24 {
+                if *cancel_rx.borrow() {
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                port = resolve_agy_endpoint_port(state, &conv.id, &ep).await;
+                if port.is_some() {
+                    break;
+                }
+            }
         }
-        _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        if let Some(https_port) = port {
+            let mut delivered = false;
+            for attempt in 0..2 {
+                let try_port = if attempt == 0 {
+                    Some(https_port)
+                } else {
+                    state
+                        .live_runner
+                        .set_agy_rpc_port(&conv.id, ep.instance_id, None)
+                        .await;
+                    let fresh_ep = AgyRpcEndpoint {
+                        cached_https_port: None,
+                        ..ep.clone()
+                    };
+                    resolve_agy_endpoint_port(state, &conv.id, &fresh_ep).await
+                };
+                let Some(p) = try_port else {
+                    break;
+                };
+                if let Some(plan_model) = resolve_agy_plan_model(
+                    &client,
+                    p,
+                    &ep.csrf_token,
+                    &ep.bridge_dir,
+                    requested_model,
+                    conv.reported_model.as_deref(),
+                )
+                .await
+                {
+                    match send_agy_user_cascade_message(
+                        &client,
+                        p,
+                        &ep.csrf_token,
+                        &cascade_id,
+                        &prompt,
+                        &plan_model,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            delivered = true;
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %conv.id,
+                                cascade_id = %cascade_id,
+                                port = p,
+                                attempt,
+                                error = %err,
+                                "SendUserCascadeMessage failed; retrying or falling back to chunked PTY paste"
+                            );
+                        }
+                    }
+                }
+            }
+            if delivered {
+                return Ok(false);
+            }
+        }
     }
-    terminal.write_input(b"\r")?;
-    Ok(false)
+
+    // Turn 1 (brand-new session minting a TUI-attached conversation) or RPC fallback:
+    // chunked bracketed paste keeps large multiline prompts intact without stalling PTY I/O.
+    write_chunked_bracketed_paste(&terminal, &prompt, cancel_rx).await
 }
 
 fn codex_home_dir() -> Option<PathBuf> {
@@ -2065,15 +2281,7 @@ async fn run_shared_codex_turn(
     let terminal = opened.terminal;
 
     if opened.already_connected {
-        terminal.write_input(format!("\x1b[200~{prompt}\x1b[201~").as_bytes())?;
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                let _ = terminal.write_input(b"\x1b");
-                return Ok(true);
-            }
-            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
-        }
-        terminal.write_input(b"\r")?;
+        return write_chunked_bracketed_paste(&terminal, &prompt, cancel_rx).await;
     }
     Ok(false)
 }
@@ -3425,6 +3633,15 @@ async fn sync_antigravity_transcript_slice(
     result
 }
 
+fn build_agy_rpc_client(timeout: Duration) -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .ok()
+}
+
 /// Extract the latest loopback HTTPS connect-RPC port from an `agy-<session>.log` file.
 fn parse_agy_https_port(log_contents: &str) -> Option<u16> {
     const MARKER: &str = "Language server listening on random port at ";
@@ -3437,6 +3654,208 @@ fn parse_agy_https_port(log_contents: &str) -> Option<u16> {
         }
     }
     None
+}
+
+async fn resolve_agy_endpoint_port(
+    state: &AppState,
+    session_id: &str,
+    ep: &AgyRpcEndpoint,
+) -> Option<u16> {
+    if let Some(port) = ep.cached_https_port {
+        return Some(port);
+    }
+    let raw = tokio::fs::read_to_string(&ep.log_file).await.ok()?;
+    let port = parse_agy_https_port(&raw)?;
+    state
+        .live_runner
+        .set_agy_rpc_port(session_id, ep.instance_id, Some(port))
+        .await;
+    Some(port)
+}
+
+/// Pure model-enum resolver matching upstream `omnigent/harnesses/antigravity_native/rpc.py`:
+/// resolves a requested model key, `settings.json` display name (e.g. `"Orchestrator (Neon)"`),
+/// reported model key, or `defaultAgentModelId` to `agy`'s version-volatile `planModel` enum.
+fn resolve_agy_plan_model_from_catalog(
+    catalog: &JsonValue,
+    requested_model: Option<&str>,
+    settings_model: Option<&str>,
+    reported_model: Option<&str>,
+) -> Option<String> {
+    let inner = catalog.get("response").unwrap_or(catalog);
+    let models = inner.get("models")?.as_object()?;
+    let lookup = |needle: &str| -> Option<String> {
+        let needle = needle.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(entry) = models.get(needle)
+            && let Some(m) = entry
+                .get("model")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+        {
+            return Some(m.to_owned());
+        }
+        let lower = needle.to_ascii_lowercase();
+        for (k, entry) in models {
+            let model_enum = entry
+                .get("model")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let Some(model_enum) = model_enum else {
+                continue;
+            };
+            let display = entry
+                .get("displayName")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if k.eq_ignore_ascii_case(&lower)
+                || model_enum.eq_ignore_ascii_case(&lower)
+                || display.eq_ignore_ascii_case(&lower)
+            {
+                return Some(model_enum.to_owned());
+            }
+        }
+        None
+    };
+
+    for candidate in [
+        requested_model,
+        settings_model,
+        reported_model,
+        inner.get("defaultAgentModelId").and_then(JsonValue::as_str),
+    ] {
+        if let Some(c) = candidate
+            && let Some(resolved) = lookup(c)
+        {
+            return Some(resolved);
+        }
+    }
+    for entry in models.values() {
+        if entry.get("recommended").and_then(JsonValue::as_bool) == Some(true)
+            && let Some(m) = entry
+                .get("model")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+        {
+            return Some(m.to_owned());
+        }
+    }
+    models.values().find_map(|entry| {
+        entry
+            .get("model")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    })
+}
+
+async fn resolve_agy_plan_model(
+    client: &reqwest::Client,
+    https_port: u16,
+    csrf_token: &str,
+    bridge_dir: &Path,
+    requested_model: Option<&str>,
+    reported_model: Option<&str>,
+) -> Option<String> {
+    let url = format!(
+        "https://127.0.0.1:{https_port}/exa.language_server_pb.LanguageServerService/GetAvailableModels"
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-codeium-csrf-token", csrf_token)
+        .body("{}")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let catalog: JsonValue = resp.json().await.ok()?;
+    let settings_path = bridge_dir
+        .join("agy-home")
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    let settings_model = tokio::fs::read_to_string(&settings_path)
+        .await
+        .ok()
+        .and_then(|raw| serde_json::from_str::<JsonValue>(&raw).ok())
+        .and_then(|v| {
+            v.get("model")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        });
+    resolve_agy_plan_model_from_catalog(
+        &catalog,
+        requested_model,
+        settings_model.as_deref(),
+        reported_model,
+    )
+}
+
+/// Deliver a user turn directly to `agy`'s language server via `SendUserCascadeMessage`
+/// connect-RPC (matching upstream `omnigent/harnesses/antigravity_native/rpc.py`).
+async fn send_agy_user_cascade_message(
+    client: &reqwest::Client,
+    https_port: u16,
+    csrf_token: &str,
+    cascade_id: &str,
+    text: &str,
+    plan_model: &str,
+) -> Result<(), String> {
+    let url = format!(
+        "https://127.0.0.1:{https_port}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage"
+    );
+    let body = json!({
+        "cascadeId": cascade_id,
+        "items": [{ "text": text }],
+        "cascadeConfig": {
+            "plannerConfig": {
+                "planModel": plan_model,
+            }
+        }
+    });
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-codeium-csrf-token", csrf_token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("transport error contacting agy: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        let err_body = resp.text().await.unwrap_or_default();
+        Err(format!("HTTP {status}: {err_body}"))
+    }
+}
+
+/// Request cancellation of active cascade steps via `CancelCascadeSteps` connect-RPC.
+async fn cancel_agy_cascade_steps(
+    client: &reqwest::Client,
+    https_port: u16,
+    csrf_token: &str,
+    cascade_id: &str,
+) -> bool {
+    let url = format!(
+        "https://127.0.0.1:{https_port}/exa.language_server_pb.LanguageServerService/CancelCascadeSteps"
+    );
+    let Ok(resp) = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-codeium-csrf-token", csrf_token)
+        .json(&json!({ "cascadeId": cascade_id }))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    resp.status().is_success()
 }
 
 /// Query agy's local connect-RPC `GetAllCascadeTrajectories` for the authoritative
@@ -3650,12 +4069,7 @@ fn spawn_antigravity_transcript_sync(
         } else {
             0
         };
-        let rpc_client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .no_proxy()
-            .timeout(Duration::from_millis(1200))
-            .build()
-            .ok();
+        let rpc_client = build_agy_rpc_client(Duration::from_millis(1200));
         let mut cached_https_port: Option<u16> = None;
         let mut tracked_ext_id = external_session_id.filter(|s| !s.trim().is_empty());
         let mut suppressed_step_ids: HashSet<String> = HashSet::new();
@@ -3686,19 +4100,33 @@ fn spawn_antigravity_transcript_sync(
             {
                 if cached_https_port.is_none()
                     && let Ok(log_raw) = tokio::fs::read_to_string(log_path).await
+                    && let Some(parsed_port) = parse_agy_https_port(&log_raw)
                 {
-                    cached_https_port = parse_agy_https_port(&log_raw);
+                    cached_https_port = Some(parsed_port);
+                    state
+                        .live_runner
+                        .set_agy_rpc_port(&session_id, expected_instance_id, Some(parsed_port))
+                        .await;
                 }
-                if let Some(port) = cached_https_port
-                    && let Some((cid, status)) =
+                if let Some(port) = cached_https_port {
+                    if let Some((cid, status)) =
                         fetch_agy_cascade_status(client, port, token, tracked_ext_id.as_deref())
                             .await
-                {
-                    if tracked_ext_id.as_deref() != Some(cid.as_str()) {
-                        tracked_ext_id = Some(cid.clone());
-                        let _ = state.metadata().set_external_session_id(&session_id, &cid);
+                    {
+                        if tracked_ext_id.as_deref() != Some(cid.as_str()) {
+                            tracked_ext_id = Some(cid.clone());
+                            let _ = state.metadata().set_external_session_id(&session_id, &cid);
+                        }
+                        cascade_status = Some(status);
+                    } else {
+                        // Never stay pinned to a stale/dead port: clear cache so the next tick
+                        // re-reads `log_path` once `agy` finishes binding its live HTTPS port.
+                        cached_https_port = None;
+                        state
+                            .live_runner
+                            .set_agy_rpc_port(&session_id, expected_instance_id, None)
+                            .await;
                     }
-                    cascade_status = Some(status);
                 }
             }
 
@@ -4909,6 +5337,56 @@ echo '{"method":"turn/completed","params":{}}'
         assert_eq!(
             compute_codex_resume_line_index(&codex_raw, &codex_existing),
             2
+        );
+    }
+
+    #[test]
+    fn resolve_agy_plan_model_prefers_override_then_settings_display_name_then_default() {
+        let catalog = json!({
+            "response": {
+                "defaultAgentModelId": "gemini-4-neon-high",
+                "models": {
+                    "gemini-4-hydrogen-high": {
+                        "displayName": "Gemini 4 Hydrogen (High)",
+                        "model": "MODEL_PLACEHOLDER_M525",
+                        "recommended": true
+                    },
+                    "gemini-4-neon-high": {
+                        "displayName": "Gemini 4 Neon (High)",
+                        "model": "MODEL_PLACEHOLDER_M532",
+                        "recommended": true
+                    },
+                    "gemini-pro-orchestrator-neon": {
+                        "displayName": "Orchestrator (Neon)",
+                        "model": "MODEL_PLACEHOLDER_M537",
+                        "recommended": true
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            resolve_agy_plan_model_from_catalog(
+                &catalog,
+                Some("gemini-4-hydrogen-high"),
+                Some("Orchestrator (Neon)"),
+                Some("gemini-4-neon-high"),
+            )
+            .as_deref(),
+            Some("MODEL_PLACEHOLDER_M525")
+        );
+        assert_eq!(
+            resolve_agy_plan_model_from_catalog(
+                &catalog,
+                None,
+                Some("Orchestrator (Neon)"),
+                Some("gemini-4-neon-high"),
+            )
+            .as_deref(),
+            Some("MODEL_PLACEHOLDER_M537")
+        );
+        assert_eq!(
+            resolve_agy_plan_model_from_catalog(&catalog, None, None, None).as_deref(),
+            Some("MODEL_PLACEHOLDER_M532")
         );
     }
 }
